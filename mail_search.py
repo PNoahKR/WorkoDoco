@@ -105,10 +105,14 @@ def read_mail_db(path):
         yield db
 
 
-def read_mail(path, mail_id):
+def read_mail(path, mail_id, *, include_original=False):
     with read_mail_db(path) as db:
-        row = db.execute("""
-            SELECT id, subject, sender, date_header, first_seen_at, body, summary
+        original = ""
+        if include_original:
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
+            original = ", raw_message" if "raw_message" in columns else ", NULL AS raw_message"
+        row = db.execute(f"""
+            SELECT id, subject, sender, date_header, first_seen_at, body, summary{original}
             FROM messages WHERE id = ?
         """, (mail_id,)).fetchone()
     if row is None:
@@ -374,8 +378,6 @@ def match_query(query):
     words = list(dict.fromkeys(word for word in WORD.findall(normalized(query)) if len(word) >= 2))
     words = [word for word in words if word not in COMMON_TERMS] or words
     words = words[:20]
-    if not words:
-        raise ValueError("검색할 프로젝트명, 문서명 또는 업무 키워드를 입력하세요.")
     # Longer Hangul phrases require adjacent bigrams from the same original word.
     phrases = [f'{{title body}} : "{word}"' for word in words]
     pairs = [" ".join(word[i:i + 2] for i in range(len(word) - 1))
@@ -411,12 +413,17 @@ def source_priority(source, document_request, words):
     return priority, tuple(-number for number in (numbers + [0] * 4)[:4])
 
 
-def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None):
+def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None,
+                 documents_only=False):
     if not 1 <= limit <= 50:
         raise ValueError("검색 결과 수는 1~50 사이여야 합니다.")
     expression, words = match_query(query)
+    if not words and not documents_only:
+        raise ValueError("검색할 프로젝트명, 문서명 또는 업무 키워드를 입력하세요.")
     if documents_dir is not None and not documents_dir.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
+    if not words:
+        return [], []
     mail_db = mail_db.resolve()
     root = documents_dir.resolve() if documents_dir is not None else None
     default_destination = search_index_path(mail_db, root)
@@ -424,7 +431,7 @@ def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None
     if destination.resolve() == mail_db:
         raise ValueError("검색 인덱스는 메일 DB와 다른 SQLite 파일이어야 합니다.")
     best_passages = {}
-    document_request = bool(DOCUMENT_REQUEST.search(normalized(query)))
+    document_request = documents_only or bool(DOCUMENT_REQUEST.search(normalized(query)))
     with closing(open_search_index(destination)) as index, index:
         index.execute("BEGIN IMMEDIATE")
         scope = index.execute("SELECT scope FROM index_scope WHERE id = 1").fetchone()
@@ -432,7 +439,8 @@ def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None
             index.execute("INSERT INTO index_scope VALUES (1, ?)", (default_destination.stem,))
         elif scope["scope"] != default_destination.stem:
             raise ValueError("이 검색 인덱스의 메일 DB 또는 문서 폴더가 현재 검색 범위와 다릅니다.")
-        refresh_mail(index, mail_db)
+        if not documents_only:
+            refresh_mail(index, mail_db)
         if root is not None:
             refresh_documents(index, root)
         indexed_sources = {row["id"]: row for row in index.execute("SELECT * FROM sources")}
@@ -440,15 +448,19 @@ def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None
             SELECT p.source_id, p.location, p.excerpt, bm25(passages, 7.0, 2.0, 2.0, 0.6)
             FROM passages
             JOIN passage_locations p ON p.id = passages.rowid
-            WHERE passages MATCH ?
+            JOIN sources s ON s.id = p.source_id
+            WHERE passages MATCH ? AND (NOT ? OR s.kind = '문서')
             ORDER BY passages.rowid
-        """, (expression,)):
-            body = normalized(excerpt)
+        """, (expression, documents_only)):
+            text = f"{indexed_sources[source_id]['title']} {excerpt}" if documents_only else excerpt
+            body = normalized(text)
             body_terms = set(WORD.findall(body))
             coverage = sum(
                 word in body_terms or (bool(HANGUL.fullmatch(word)) and word in body)
                 for word in words
             )
+            if documents_only and coverage < min(2, len(words)):
+                continue
             rank = (-coverage, score)
             if source_id not in best_passages or rank < best_passages[source_id][0]:
                 best_passages[source_id] = (rank, location, excerpt)

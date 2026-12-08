@@ -1,5 +1,6 @@
 """Extract actionable excerpts from mail without sending the text to a model."""
 
+from dataclasses import dataclass
 import re
 
 
@@ -93,7 +94,7 @@ def excerpts(lines):
     return list(dict.fromkeys(result))
 
 
-def summarize(subject, body, attached_bodies=()):
+def relevant_excerpts(subject, body, attached_bodies):
     sections = body_sections(body)
     forwarded = bool(FORWARD_SUBJECT.match(subject) or attached_bodies or any(
         FORWARD_MARKER.match(line.strip().lstrip("> ").strip()) for line in body.splitlines()
@@ -109,7 +110,11 @@ def summarize(subject, body, attached_bodies=()):
             any(DEADLINE.search(line) for line in group)
         )
 
-    candidates = max(originals, key=evidence) if originals else active
+    return (max(originals, key=evidence) if originals else active), forwarded
+
+
+def summarize(subject, body, attached_bodies=()):
+    candidates, forwarded = relevant_excerpts(subject, body, attached_bodies)
     result_subject = " ".join(PHONE.sub(" ", subject).split()) or "(제목 없음)"
     if not candidates:
         detail = "전달 원문의 요청과 기한을 확인할 수 없습니다." if forwarded else "요약할 본문이 없습니다."
@@ -133,3 +138,55 @@ def summarize(subject, body, attached_bodies=()):
             )
         selected.append(line)
     return f"{result_subject} — {' '.join(selected)}"
+
+
+ASSIGNEE = re.compile(r"^(?:담당자|담당|assignee)\s*[:：]\s*(?P<value>.+)$", re.I)
+DUE_LABEL = re.compile(r"^(?:(?:제출|회신|완료)\s*)?(?:기한|마감|납기|due|deadline)(?:일시?)?\s*[:：]\s*",
+                       re.I)
+CLOCK = r"(?:오전\s*|오후\s*)?\d{1,2}(?::[0-5]\d|\s*시(?:\s*\d{1,2}\s*분)?)"
+DUE_TIME = re.compile(
+    r"(?:(?:(?:이번|다음)\s*주\s*)?(?:[월화수목금토일]요일|오늘|내일|모레|금일|명일|"
+    r"\d{1,4}[./-]\d{1,2}(?:[./-]\d{1,2})?|\d{1,2}\s*월\s*\d{1,2}\s*일)"
+    rf"(?:\s*{CLOCK})?|이번\s*주|다음\s*주|금주|업무\s*종료|\d{{1,2}}\s*일|{CLOCK})\s*까지"
+)
+REQUEST_FORM = re.compile(
+    r"^요청(?:\s*사항)?\s*[:：]\s*\S|요청(?:드립니다|합니다)?[.!?。]?$|"
+    r"부탁|주시기|주십시오|주세요|바랍니다|"
+    r"\bplease\b|^(?:submit|respond|reply)\b", re.I
+)
+UNSPECIFIED = re.compile(r"(?:(?:미정|미지정|미확정)(?:입니다)?|없음|추후.*|TBD|TBA|N/A|[-–—])", re.I)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    value: str
+    sentence: str
+
+
+@dataclass(frozen=True)
+class WorkDetails:
+    requests: tuple[str, ...]
+    assignees: tuple[Evidence, ...]
+    deadlines: tuple[Evidence, ...]
+
+
+def analyze_work(subject, body, attached_bodies=()):
+    candidates, _ = relevant_excerpts(subject, body, attached_bodies)
+    requests = []
+    assignees = []
+    deadlines = []
+    for sentence in candidates:
+        owner = ASSIGNEE.match(sentence)
+        due_label = DUE_LABEL.match(sentence)
+        if owner:
+            value = owner["value"].rstrip(" .!?。")
+            if not UNSPECIFIED.fullmatch(value):
+                assignees.append(Evidence(value, sentence))
+        elif due_label:
+            value = sentence[due_label.end():].rstrip(" .!?。")
+            if value and not UNSPECIFIED.fullmatch(value):
+                deadlines.append(Evidence(value, sentence))
+        elif REQUEST_FORM.search(sentence):
+            requests.append(sentence)
+            deadlines.extend(Evidence(match[0], sentence) for match in DUE_TIME.finditer(sentence))
+    return WorkDetails(tuple(requests[:3]), tuple(assignees), tuple(deadlines))

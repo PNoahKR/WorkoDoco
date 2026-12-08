@@ -2,7 +2,7 @@
 host = "pop.example.com"
 port = 995
 username = "test@example.com"
-# ca_file = 'C:\certs\company-ca.pem'
+# ca_file = "/path/to/company-ca.pem"
 # received_by = "mx.example.com"
 
 # 메신저 알림을 실행할 때 설정한다.
@@ -10,7 +10,7 @@ username = "test@example.com"
 # provider = "webhook"
 # webhook_url = "https://messenger.example.com/webhook/..."
 # flow_webhook_token = "FLOW 커스텀 웹훅을 사용할 때만 입력"
-# ca_file = 'C:\certs\company-ca.pem'
+# ca_file = "/path/to/company-ca.pem"
 
 # 카카오톡 나와의 채팅을 사용하려면 위 [messenger]의 provider를 "kakao"로 설정한다.
 # [kakao]
@@ -19,4 +19,4 @@ username = "test@example.com"
 # link_url = "https://developers.kakao.com"
 
 # [rag]
-# documents_dir = 'C:\회사문서\업무자료'
+# documents_dir = "/path/to/업무자료"

@@ -1,5 +1,9 @@
 .mail-agent/
 mail_agent.local.toml
+.env
+.venv/
 __pycache__/
 *.sqlite3
 *.sqlite3-*
+.idea/
+.DS_Store

@@ -27,7 +27,7 @@ from mail_notifications import (
     set_server_baseline,
 )
 from mail_search import display_text, read_mail, search_local
-from mail_summary import summarize
+from mail_summary import analyze_work, summarize
 
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
@@ -127,21 +127,26 @@ def message_body(mail):
     return body.strip()
 
 
+def forwarded_bodies(mail):
+    return [
+        message_body(message)
+        for part in mail.walk()
+        if part.get_content_type() == "message/rfc822" and part.is_multipart()
+        for message in part.iter_parts()
+    ]
+
+
 def parse_mail(raw):
     mail = BytesParser(policy=policy.default).parsebytes(raw)
     subject = str(mail.get("Subject", "")).strip() or "(제목 없음)"
     body = message_body(mail)
-    forwarded = []
-    for part in mail.walk():
-        if part.get_content_type() == "message/rfc822" and part.is_multipart():
-            forwarded.extend(message_body(message) for message in part.iter_parts())
     return {
         "subject": subject,
         "sender": str(mail.get("From", "")),
         "message_id": str(mail.get("Message-ID", "")),
         "date_header": str(mail.get("Date", "")),
         "body": body,
-        "summary": summarize(subject, body, forwarded),
+        "summary": summarize(subject, body, forwarded_bodies(mail)),
         "trace": str(mail.get("Received", "")),
     }
 
@@ -305,7 +310,7 @@ def print_json(value):
 
 def list_messages(db, account_id, limit):
     return [dict(row) for row in db.execute("""
-        SELECT account_id, uidl, sender, subject, date_header, first_seen_at, summary,
+        SELECT id, account_id, uidl, sender, subject, date_header, first_seen_at, summary,
                raw_message IS NOT NULL AS has_original
         FROM messages
         WHERE :account_id IS NULL OR account_id = :account_id
@@ -438,6 +443,41 @@ def print_search_hits(hits, skipped):
         print(f"검색에서 제외된 파일 · {path} · {reason}", file=sys.stderr)
 
 
+def document_directory(args):
+    settings = load_settings(args.config)
+    configured = settings.get("MAIL_SEARCH_DOCUMENTS", "").strip()
+    return args.docs or (Path(configured).expanduser() if configured else None)
+
+
+def print_preview(db_path, mail_id, documents, limit):
+    mail = read_mail(db_path, mail_id, include_original=True)
+    raw = mail["raw_message"]
+    forwarded = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
+    details = analyze_work(mail["subject"], mail["body"], forwarded)
+    hits, skipped = [], []
+    if documents is not None:
+        subject = mail["subject"] if mail["subject"] != "(제목 없음)" else ""
+        query = " ".join((subject, *details.requests))
+        hits, skipped = search_local(query, db_path, documents, limit, documents_only=True)
+
+    print(f"메일 #{mail_id} · {display_text(mail['subject'])}")
+    print(f"요약 · {display_text(mail['summary'])}" if mail["summary"] else "요약 · 저장된 내용 없음")
+    print("다음 조치")
+    for request in details.requests or ("확인된 요청 없음",):
+        print(f"  {display_text(request)}")
+    for label, entries in (("담당자", details.assignees), ("기한", details.deadlines)):
+        print(label)
+        if not entries:
+            print("  명시된 내용 없음")
+        for entry in entries:
+            print(f"  {display_text(entry.value)} · 근거: {display_text(entry.sentence)}")
+    print("관련 문서 후보")
+    if documents is None:
+        print("  문서 폴더를 지정하려면 --docs를 사용하세요.")
+    else:
+        print_search_hits(hits, skipped)
+
+
 def main():
     parser = argparse.ArgumentParser(description="POP3S 메일 수집 및 요약 MVP")
     parser.add_argument("--db", type=Path, help="SQLite DB 경로")
@@ -462,25 +502,31 @@ def main():
     search.add_argument("--limit", type=int, default=5)
     show = commands.add_parser("show-mail", help="검색 결과에 인용된 메일 본문 조회")
     show.add_argument("id", type=int)
+    preview = commands.add_parser("preview", help="메일 한 통의 다음 조치, 기한과 관련 문서 미리보기")
+    preview.add_argument("id", type=int)
+    preview.add_argument("--docs", type=Path, help="검색할 사내 문서 폴더")
+    preview.add_argument("--limit", type=int, default=3, help="관련 문서 후보 개수")
     args = parser.parse_args()
     if args.db is None:
-        args.db = GROUPWARE_DB if args.command in ("search", "show-mail") else DEFAULT_DB
+        args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview") else DEFAULT_DB
     if args.command == "list" and args.limit < 1:
         listing.error("--limit은 양수여야 합니다.")
     if args.command == "run" and args.poll_seconds < 1:
         runner.error("--poll-seconds는 양수여야 합니다.")
     if args.command == "search" and not 1 <= args.limit <= 50:
         search.error("--limit은 1~50 사이여야 합니다.")
+    if args.command == "preview" and not 1 <= args.limit <= 50:
+        preview.error("--limit은 1~50 사이여야 합니다.")
 
     try:
         if args.command == "search":
-            settings = load_settings(args.config)
-            configured_dir = settings.get("MAIL_SEARCH_DOCUMENTS", "").strip()
-            documents = args.docs or (Path(configured_dir) if configured_dir else None)
+            documents = document_directory(args)
             if documents is None:
                 print("문서 폴더 설정이 없어 저장된 메일만 검색합니다.", file=sys.stderr)
             hits, skipped = search_local(args.query, args.db, documents, args.limit)
             print_search_hits(hits, skipped)
+        elif args.command == "preview":
+            print_preview(args.db, args.id, document_directory(args), args.limit)
         elif args.command == "show-mail":
             print_json(read_mail(args.db, args.id))
         elif args.command == "check":
