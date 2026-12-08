@@ -1,0 +1,135 @@
+"""Extract actionable excerpts from mail without sending the text to a model."""
+
+import re
+
+
+FORWARD_SUBJECT = re.compile(r"^(?:\s*(?:re|답장)\s*:\s*)*(?:fw|fwd|전달)\s*:", re.I)
+FORWARD_MARKER = re.compile(
+    r"^(?:-{2,}\s*)?(?:begin forwarded message|forwarded message|original message|"
+    r"전달된 메시지|전달 메일|원본 메일|원본 메시지)(?:\s*[-:：]+)?$", re.I
+)
+REPLY_MARKER = re.compile(r"^On .+ wrote:\s*$|^.+(?:님이 작성|님이 쓴 글)[:：]\s*$", re.I)
+HEADER = re.compile(
+    r"^(from|sent|date|to|cc|subject|보낸\s*사람|보낸\s*날짜|받는\s*사람|참조|제목|날짜)\s*[:：]",
+    re.I,
+)
+PHONE = re.compile(
+    r"(?<!\d)(?:(?<!\w)(?:mobile|phone|tel|fax|연락처|전화|팩스|[MFT])[.:：]?\s*)?"
+    r"(?:(?:\(0\d{1,3}\)|0(?:1[016789]|2|[3-6][1-5]|70|80|50[2-8])|"
+    r"\+82[ .-]*(?:\(0\)[ .-]*)?(?:10|11|16|17|18|19|2|[3-6][1-5]|70|80|50[2-8]))"
+    r"[ .-]*\d{3,4}[ .-]*\d{4}|1[568]\d{2}[- ]\d{4}|"
+    r"\+[1-9]\d{0,2}[ .-]+(?:\(\d{1,4}\)|\d{1,4})[ .-]+\d{2,4}[ .-]+\d{3,4})(?!\d)"
+    r"(?:\s*(?:내선|ext\.?|x)\s*\d{1,6})?", re.I
+)
+CONTACT_LINE = re.compile(
+    r"^(?:mobile|phone|tel|fax|휴대\s*전화|연락처|전화|팩스|e-?mail|이메일|[MFT])"
+    r"(?:\s*[:：.]\s*|\s+)(?:[+(\d]|\S+@)|^<?[^\s<>]+@[^\s<>]+>?$", re.I
+)
+SIGNATURE = re.compile(
+    r"^(?:--|sent from my .+|\[?서명\]?|(?:best|kind|warm) regards[,]?|regards[,]?|sincerely[,]?|"
+    r"(?:이|본)\s*(?:메일|이메일)은\s*지정된.*)$"
+    r"|^[가-힣]{2,4}\s*(?:드림|올림|배상)\s*\.?$"
+    r"|^[가-힣]{2,4}(?:\s+(?:I|\||[\w가-힣]+(?:팀|본부),?)){0,3}"
+    r"\s+(?:책임매니저|책임|선임|수석|팀장|매니저|차장|부장|대리)(?:[\s,|].*)?$",
+    re.I,
+)
+GREETING = re.compile(
+    r"^(?:안녕하세요(?:[.,!]?\s*\S{2,10}입니다)?|감사합니다|수고하세요|감사드립니다|"
+    r"thanks|thank you|(?:내용\s*)?(?:공유|전달|참조)(?:해\s*)?(?:드립니다|합니다)|"
+    r"업무에 참고\s*(?:바랍니다|부탁드립니다)|fyi)[.!。 ]*$", re.I
+)
+IDENTITY = re.compile(r"^(?:(?:[\w가-힣]+(?:팀|본부)|인젠트)\s+)?[가-힣]{2,4}\s*입니다[.!。 ]*$")
+REQUEST = re.compile(
+    r"요청|부탁|주시기|주십시오|주세요|바랍니다|회신|제출|송부|검토\s*(?:해|요청)|"
+    r"확인\s*(?:해|요청)|\bplease\b|\b(?:submit|respond|reply)\b", re.I
+)
+DEADLINE = re.compile(
+    r"(?:기한|마감|납기)(?:일|일시)?(?:\s*[:：]\s*[^\n.!?]+)?|"
+    r"(?:\d{1,4}[./-]\d{1,2}(?:[./-]\d{1,2})?|\d{1,2}\s*월\s*\d{1,2}\s*일|"
+    r"\d{1,2}\s*(?:일|시|분)|[월화수목금토일]요일|[월화수목금토일]요?|"
+    r"오늘|내일|모레|금일|명일|금주|이번\s*주|다음\s*주|오전|오후|업무\s*종료)"
+    r"[^\n.!?]{0,20}?까지|\b(?:deadline|due|EOD|COB)\b", re.I
+)
+
+
+def body_sections(body):
+    """Find forwarding boundaries without treating every quote as a new request."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    sections = [[]]
+    in_headers = False
+    for index, raw in enumerate(lines):
+        quoted = raw.startswith(">")
+        line = raw.lstrip("> ").strip()
+        header = HEADER.match(line)
+        begins_headers = header and re.fullmatch(r"from|보낸\s*사람", header[1], re.I)
+        if FORWARD_MARKER.match(line) or REPLY_MARKER.match(line):
+            sections.append([])
+            in_headers = True
+        elif begins_headers and not in_headers and any(
+            HEADER.match(candidate.lstrip("> ").strip()) for candidate in lines[index + 1:index + 4]
+        ):
+            sections.append([])
+            in_headers = True
+        elif not (in_headers and header):
+            if quoted and len(sections) == 1:
+                sections.append([])
+            if line:
+                sections[-1].append(line)
+            in_headers = False
+    return sections
+
+
+def excerpts(lines):
+    result = []
+    for line in lines:
+        if SIGNATURE.search(line):
+            break
+        if CONTACT_LINE.match(line):
+            continue
+        cleaned = PHONE.sub(" ", line).strip(" ,;/|")
+        for sentence in re.split(r"(?<=[.!?。])\s+", " ".join(cleaned.split())):
+            if sentence and not GREETING.fullmatch(sentence) and not IDENTITY.fullmatch(sentence):
+                result.append(sentence)
+    return list(dict.fromkeys(result))
+
+
+def summarize(subject, body, attached_bodies=()):
+    sections = body_sections(body)
+    forwarded = bool(FORWARD_SUBJECT.match(subject) or attached_bodies or any(
+        FORWARD_MARKER.match(line.strip().lstrip("> ").strip()) for line in body.splitlines()
+    ))
+    active = excerpts(sections[0])
+    originals = [excerpts(section) for section in sections[1:]] if forwarded else []
+    for attached in attached_bodies:
+        originals.extend(excerpts(section) for section in body_sections(attached))
+    originals = [group for group in originals if group]
+
+    def evidence(group):
+        return bool(any(REQUEST.search(line) for line in group)) + bool(
+            any(DEADLINE.search(line) for line in group)
+        )
+
+    candidates = max(originals, key=evidence) if originals else active
+    result_subject = " ".join(PHONE.sub(" ", subject).split()) or "(제목 없음)"
+    if not candidates:
+        detail = "전달 원문의 요청과 기한을 확인할 수 없습니다." if forwarded else "요약할 본문이 없습니다."
+        return f"{result_subject} — {detail}"
+
+    def relevance(index):
+        line = candidates[index]
+        return 3 * bool(REQUEST.search(line)) + 4 * bool(DEADLINE.search(line)), -index
+
+    ranked = sorted(range(len(candidates)), key=relevance, reverse=True)
+    actionable = [index for index in ranked if relevance(index)[0] > 0]
+    chosen = sorted((actionable or ranked)[:3])
+    selected = []
+    for index in chosen:
+        line = candidates[index]
+        if len(line) > 160:
+            marker = DEADLINE.search(line) or REQUEST.search(line)
+            start = max(0, marker.end() - 135) if marker else 0
+            line = ("…" if start else "") + line[start:start + 157] + (
+                "…" if len(line) > start + 157 else ""
+            )
+        selected.append(line)
+    return f"{result_subject} — {' '.join(selected)}"
