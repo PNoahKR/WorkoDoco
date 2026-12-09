@@ -73,8 +73,9 @@ class MailPreviewTest(unittest.TestCase):
         headline, body_and_sources = kakao.split("\n", 1)
         message, sources = body_and_sources.split("\n\n출처 상세\n", 1)
         self.assertIn(f"({len(message)}/200자)", headline)
-        self.assertEqual(message.splitlines()[:2],
-                         ["요청 · 검수자료 체크리스트 작성", "기한 · 금요일 15:00까지"])
+        self.assertIn("내용\n- 검수자료 체크리스트 작성", message)
+        self.assertIn("기한 · 금요일 15:00까지", message)
+        self.assertTrue(message.endswith("메일 #1"))
         self.assertIn("출처 [1] · 검수자료 체크리스트", message)
         self.assertIn(str(matching.resolve()), sources)
         self.assertIn("테스트 결과표입니다.", sources)
@@ -102,7 +103,7 @@ class MailPreviewTest(unittest.TestCase):
         self.assertIn("기한\n  명시된 내용 없음", output)
         self.assertNotIn("자료 공유드립니다.", output)
 
-    def test_kakao_length_keeps_deadline_and_source_when_request_is_long(self):
+    def test_kakao_length_keeps_deadline_and_mail_id_when_request_is_long(self):
         source = Source("문서", "검수자료 확인 절차 " * 16, Path("검수자료.pdf"))
         hit = Hit(source, "7쪽 구간 2", "검수자료 작성 단계입니다.")
         details = WorkDetails(
@@ -110,15 +111,43 @@ class MailPreviewTest(unittest.TestCase):
             (),
             (Evidence("다음 주 금요일 17:00까지", "다음 주 금요일 17:00까지 회신해 주세요."),),
         )
-        message, displayed = kakao_preview_text(details, [hit], True)
+        mail = {"id": 1, "sender": "QA", "subject": "검수자료", "body": "", "raw_message": None}
+        message, _ = kakao_preview_text(mail, details, [hit])
         self.assertLessEqual(len(message), 200)
-        request, deadline, citation = message.splitlines()
-        self.assertTrue(request.startswith("요청 · 검수자료"))
-        self.assertTrue(request.endswith("…"))
-        self.assertEqual(deadline, "기한 · 다음 주 금요일 17:00까지")
-        self.assertTrue(citation.startswith("출처 [1] · 검수자료"))
-        self.assertTrue(citation.endswith(" · 7쪽"))
-        self.assertEqual(displayed, [hit])
+        self.assertIn("내용\n- 검수자료", message)
+        self.assertIn("기한 · 다음 주 금요일 17:00까지", message)
+        self.assertTrue(message.endswith("메일 #1"))
+
+    def test_forwarded_dr_schedule_preserves_korean_window_and_support_condition(self):
+        with closing(open_db(self.db_path)) as db, db:
+            db.execute("""
+                INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
+                                      body, summary, first_seen_at)
+                VALUES ('test', 'one', '', '김담당 <staff@example.invalid>', ?, '', ?, '', '')
+            """, ("Fw: [가상고객] DR 전환 지원", """고객사 공지 공유드립니다.
+-----Original Message-----
+Subject: DR 전환 지원
+폴란드
+12월 9일(수) 17:00
+12월 9일(수) 21:00
+한국
+12월 10일(목) 01:00
+12월 10일(목) 05:00
+각 S/W의 서비스 정지 및 시작 중 문제가 생길 수 있습니다.
+엔지니어는 단톡방에 참여하시어 문제가 발생했을 경우에만 지원을 부탁드립니다.
+사전 준비를 위해 참여는 지금부터 부탁드립니다.
+참여코드: fake-private
+"""))
+
+        output = self.preview("--kakao")
+        message = output.split("\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(message.splitlines(), [
+            "보낸 사람 · 김담당", "제목 · [가상고객] DR 전환 지원", "내용",
+            "- 12/10 01:00~05:00 (한국 시간) DR 전환 작업 예정.",
+            "- 담당 엔지니어 오픈채팅방 사전 입장 요청. 서비스 정지·시작 중 문제가 생길 때만 지원.",
+            "메일 #1",
+        ])
+        self.assertLessEqual(len(message), 200)
 
     def test_kakao_test_notification_sends_preview_text_for_one_fresh_mail(self):
         docs = self.folder / "docs"

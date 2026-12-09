@@ -197,3 +197,43 @@ def analyze_work(subject, body, attached_bodies=()):
             if standalone_due:
                 deadlines.append(Evidence(standalone_due[0], sentence))
     return WorkDetails(tuple(requests[:3]), tuple(assignees), tuple(deadlines))
+
+
+WINDOW_DATE = r"(?:\d{1,2}\s*월\s*\d{1,2}\s*일|\d{1,2}[/.]\d{1,2})"
+WINDOW_TIME = r"(?:[01]?\d|2[0-3]):[0-5]\d"
+WINDOW_START = re.compile(rf"(?P<date>{WINDOW_DATE})(?:\([월화수목금토일](?:요일)?\))?\s*(?P<time>{WINDOW_TIME})")
+WINDOW_END = re.compile(rf"\s*(?:[~～–-]\s*(?:{WINDOW_DATE}\s*)?)?(?P<time>{WINDOW_TIME})")
+
+
+def support_window_summary(subject, candidates):
+    body = " ".join(candidates)
+    if not (re.search(r"DR\s*전환", f"{subject} {body}", re.I)
+            and re.search(r"(?:오픈채팅방|단톡방|단체대화방).{0,130}참여", body)
+            and re.search(r"(?:문제|장애).{0,45}(?:경우(?:에)?|때|시에)\s*만.{0,30}지원", body)):
+        return ()
+
+    action = "담당 엔지니어 오픈채팅방 입장 요청. 서비스 정지·시작 중 문제가 생길 때만 지원."
+    if not re.search(r"서비스\s*정지\s*(?:및|·|/|와)?\s*시작", body):
+        action = "담당 엔지니어 오픈채팅방 입장 요청. 문제가 생길 때만 지원."
+    if re.search(r"(?:사전|지금\s*부터|미리).{0,65}(?:참여|입장)|(?:참여|입장).{0,25}지금\s*부터", body):
+        action = action.replace("오픈채팅방 입장", "오픈채팅방 사전 입장")
+
+    korea = re.search(r"(?:🇰🇷\s*)?한국(?:\s*(?:시간|기준))?\s*[:：|]?\s*[★*]*\s*(?=\d)", body)
+    scope = body[korea.end():] if korea else body
+    start = WINDOW_START.search(scope)
+    if not start:
+        return (action,)
+    rest = scope[start.end():].lstrip(" *|")
+    end_with_date = WINDOW_START.match(rest)
+    end = end_with_date or WINDOW_END.match(rest)
+    if not end:
+        return (action,)
+    date = re.findall(r"\d+", start["date"])
+    when = f"{int(date[0])}/{int(date[1])} {start['time']}"
+    if end_with_date and end["date"] != start["date"]:
+        end_date = re.findall(r"\d+", end["date"])
+        when += f"~{int(end_date[0])}/{int(end_date[1])} {end['time']}"
+    else:
+        when += f"~{end['time']}"
+    zone = " (한국 시간)" if korea else ""
+    return (f"{when}{zone} DR 전환 작업 예정.", action)

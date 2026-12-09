@@ -147,11 +147,9 @@ class MailAgentTest(unittest.TestCase):
                                   render_mail=kakao_mail_renderer(self.db_path, None))
         self.assertEqual(counts["sent"], 3)
         texts = [json.loads(call.args[2]["template_object"])["text"] for call in post.call_args_list]
-        self.assertCountEqual([text.splitlines()[:2] for text in texts], [
-            [f"요청 · {request}", f"기한 · {due}"],
-            [f"요청 · {request}", "기한 · 명시 없음"],
-            [f"요청 · {request}", "기한 · 명시 없음"],
-        ])
+        self.assertTrue(all(f"내용\n- {request}" in text for text in texts))
+        self.assertEqual(sum(f"기한 · {due}" in text for text in texts), 1)
+        self.assertTrue(all("기한 · 명시 없음" not in text for text in texts))
 
     def test_refresh_work_stores_explicit_values_and_preserves_source_mail(self):
         with self.db:

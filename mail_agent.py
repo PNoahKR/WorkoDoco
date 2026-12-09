@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 import getpass
 from html.parser import HTMLParser
 import json
@@ -22,18 +22,21 @@ import sys
 from threading import Event, Thread
 import tomllib
 
+from mail_ai import redact_excerpt, request_brief
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
 from mail_notifications import (
     dispatch_due, make_webhook, open_outbox, refresh_unsent_summaries, send_test_summary,
     set_server_baseline,
 )
 from mail_search import REQUEST_HEADER, display_text, read_mail, request_search_terms, search_local
-from mail_summary import Evidence, WorkDetails, analyze_work, summarize
+from mail_summary import Evidence, WorkDetails, analyze_work, relevant_excerpts, summarize, support_window_summary
 
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
 GROUPWARE_DB = Path(".mail-agent") / "groupware-test.sqlite3"
 LOCAL_CONFIG = Path("mail_agent.local.toml")
+LOCAL_ENV = Path(".env")
+AI_ENV_KEYS = {"OPENAI_API_KEY", "OPENAI_MODEL"}
 CONFIG_FIELDS = {
     "pop3": {
         "host": ("POP3_HOST", str),
@@ -59,7 +62,27 @@ CONFIG_FIELDS = {
 }
 
 
-def load_settings(config_path=None, environ=None):
+def load_ai_env(path):
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return {}
+    except UnicodeError as error:
+        raise ValueError(".env 파일을 UTF-8로 저장하세요.") from error
+
+    values = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        key = key.strip()
+        if separator and key in AI_ENV_KEYS:
+            value = value.strip()
+            if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                value = value[1:-1]
+            values[key] = value
+    return values
+
+
+def load_settings(config_path=None, environ=None, *, include_ai=False):
     path = config_path or LOCAL_CONFIG
     values = {}
     if config_path is not None or path.exists():
@@ -80,7 +103,8 @@ def load_settings(config_path=None, environ=None):
                         "예시 파일을 확인하고 비밀번호는 실행 시 입력하세요."
                     )
                 values[field[0]] = value
-    return ChainMap(os.environ if environ is None else environ, values)
+    dotenv = load_ai_env(LOCAL_ENV) if include_ai else {}
+    return ChainMap(os.environ if environ is None else environ, dotenv, values)
 
 
 class HtmlText(HTMLParser):
@@ -504,49 +528,91 @@ def document_directory(args, settings=None):
     return args.docs or (Path(configured).expanduser() if configured else None)
 
 
-def kakao_preview_text(details, hits, documents_searched, limit=TEXT_LIMIT):
-    def clip(text, limit):
-        return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
+    def clip(text, budget):
+        return text if len(text) <= budget else text[:budget - 1].rstrip() + "…"
 
-    requests = []
-    for request in details.requests:
-        if not REQUEST_HEADER.match(request.strip()):
-            request = re.sub(r"^요청(?:\s*사항)?\s*[:：]\s*", "", display_text(request))
-            if request and request not in requests:
-                requests.append(request)
-    specific = [request for request in requests if request_search_terms((request,))[1]]
-    request_text = " / ".join(specific or requests) or "확인된 요청 없음"
-    deadlines = dict.fromkeys(display_text(entry.value) for entry in details.deadlines)
-    deadline_text = clip(" / ".join(deadlines) or "명시 없음", 54)
-    lines = [f"기한 · {deadline_text}"]
+    sender, address = parseaddr(mail["sender"])
+    sender = redact_excerpt(sender) or address or "미상"
+    title = redact_excerpt(re.sub(r"^(?:\s*(?:re|fwd?|답장|전달)\s*:\s*)+", "",
+                                  mail["subject"], flags=re.I)) or "(제목 없음)"
+    footer = f"메일 #{mail['id']}"
+    deadlines = [redact_excerpt(entry.value) for entry in details.deadlines]
+    assignees = [redact_excerpt(entry.value) for entry in details.assignees]
+    raw = mail["raw_message"]
+    attached = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
+    excerpts, _ = relevant_excerpts(mail["subject"], mail["body"], attached)
 
+    preserve_content = bool(brief)
+    if brief:
+        content = [brief.summary]
+        content.extend(value for value in (brief.schedule, brief.condition)
+                       if value and not any(value in line for line in content))
+        extra = [f"확인 · {brief.confirmation}"] if brief.confirmation else []
+    else:
+        content = list(support_window_summary(mail['subject'], excerpts))
+        preserve_content = bool(content)
+        if not content:
+            requests = [
+                redact_excerpt(re.sub(r"^요청(?:\s*사항)?\s*[:：]\s*", "", request))
+                for request in details.requests if not REQUEST_HEADER.match(request.strip())
+            ]
+            specific = [request for request in requests if request_search_terms((request,))[1]]
+            content = (specific or requests or [redact_excerpt(line) for line in excerpts])[:2]
+        extra = [f"담당 · {', '.join(filter(None, assignees))}"] if any(assignees) else []
+    content = list(dict.fromkeys(filter(None, content))) or ["원문 확인"]
+    extra.extend(f"기한 · {due}" for due in dict.fromkeys(filter(None, deadlines))
+                 if not any(due in line for line in content) and f"기한 · {due}" not in extra)
+
+    sender_limit, title_limit = 24, 52
+    header = [f"보낸 사람 · {clip(sender, sender_limit)}", f"제목 · {clip(title, title_limit)}", "내용"]
+    lines = [f"- {line}" for line in content]
+    if len("\n".join([*header, *lines, *extra, footer])) > limit:
+        header = [f"보낸 사람 · {clip(sender, 16)}", f"제목 · {clip(title, 30)}", "내용"]
+
+    fixed = len("\n".join([*header, footer])) + 1
+    available = limit - fixed
+    if preserve_content:
+        kept = [*lines]
+    else:
+        kept = []
+    reserved = sum(len(line) + 1 for line in kept)
+    metadata = []
+    for line in extra:
+        if len(line) + 1 <= available - reserved - 18:
+            metadata.append(line)
+            reserved += len(line) + 1
+    if not preserve_content:
+        for line in lines:
+            room = available - reserved - 1
+            if room < 10:
+                break
+            kept.append(clip(line, room))
+            reserved += len(kept[-1]) + 1
+    if reserved > available and brief:
+        return None, []
+    if not kept or reserved > available:
+        kept = ["- 원문 확인"]
+    kept.extend(metadata)
+    text = "\n".join([*header, *kept, footer])
     displayed = []
-    source_budget = 78
     for hit in hits:
         if hit.source.kind != "문서":
             continue
         page = re.match(r"\d+쪽", hit.location)
         location = page[0] if page else hit.location.removeprefix("문서 ")
-        prefix = f"출처 [{len(displayed) + 1}] · "
-        suffix = f" · {location}"
-        title_limit = min(44, source_budget - len(prefix) - len(suffix) - 1)
-        title = display_text(hit.source.title)
-        if title_limit < min(16, len(title)):
-            break
-        line = prefix + clip(title, title_limit) + suffix
-        lines.append(line)
-        displayed.append(hit)
-        source_budget -= len(line) + 1
-    if documents_searched and not displayed:
-        lines.append("출처 · 근거가 확인된 문서 없음")
-
-    tail = "\n".join(lines)
-    first = "요청 · " + clip(request_text, limit - len("요청 · \n") - len(tail))
-    return f"{first}\n{tail}", displayed
+        prefix, suffix = "출처 [1] · ", f" · {location}"
+        room = limit - len(text) - 1 - len(prefix) - len(suffix)
+        document = display_text(hit.source.title)
+        if room >= min(12, len(document)):
+            text = "\n".join([*header, *kept, prefix + clip(document, room) + suffix, footer])
+            displayed.append(hit)
+        break
+    return text, displayed
 
 
-def work_notification_material(db_path, mail_id, documents, limit):
-    mail = read_mail(db_path, mail_id, include_work=True)
+def work_notification_material(db_path, mail_id, documents, limit, *, include_original=False):
+    mail = read_mail(db_path, mail_id, include_work=True, include_original=include_original)
     if mail["requests_json"] is None:
         details = work_from_saved_mail(mail)
     else:
@@ -569,17 +635,35 @@ def kakao_mail_renderer(db_path, documents):
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
 
     def render(mail_id, limit):
-        _, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3)
-        return kakao_preview_text(details, hits, documents is not None, limit)[0]
+        mail, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3, include_original=True)
+        return kakao_preview_text(mail, details, hits, limit)[0]
 
     return render
 
 
-def print_preview(db_path, mail_id, documents, limit, *, kakao=False):
-    mail, details, hits, skipped = work_notification_material(db_path, mail_id, documents, limit)
+def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_settings=None):
+    mail, details, hits, skipped = work_notification_material(
+        db_path, mail_id, documents, limit, include_original=kakao
+    )
 
     if kakao:
-        text, displayed = kakao_preview_text(details, hits, documents is not None)
+        text, displayed = kakao_preview_text(mail, details, hits)
+        if ai_settings is not None:
+            raw = mail["raw_message"]
+            attached = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
+            excerpts, _ = relevant_excerpts(mail["subject"], mail["body"], attached)
+            brief = request_brief(excerpts, ai_settings.get("OPENAI_API_KEY", "").strip(),
+                                  ai_settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
+            ai_text = kakao_preview_text(mail, details, hits, brief=brief)[0] if brief else None
+            if ai_text:
+                print(f"메일 #{mail_id} · 카카오톡 AI 미리보기 ({len(ai_text)}/{TEXT_LIMIT}자)")
+                print(ai_text)
+                print("\nAI 요약 원문 근거")
+                print(f"  {brief.evidence}")
+                print()
+                print("기존 발췌 미리보기")
+            else:
+                print("AI 요약을 사용할 수 없어 기존 미리보기를 표시합니다.", file=sys.stderr)
         print(f"메일 #{mail_id} · 카카오톡 미리보기 ({len(text)}/{TEXT_LIMIT}자)")
         print(text)
         if displayed:
@@ -642,6 +726,7 @@ def main():
     preview.add_argument("--docs", type=Path, help="검색할 사내 문서 폴더")
     preview.add_argument("--limit", type=int, default=3, help="관련 문서 후보 개수")
     preview.add_argument("--kakao", action="store_true", help="카카오톡 200자 알림을 발송 없이 미리보기")
+    preview.add_argument("--ai", action="store_true", help="OpenAI API로 요약하고 기존 발췌와 비교")
     args = parser.parse_args()
     if args.db is None:
         args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview", "refresh-work") else DEFAULT_DB
@@ -656,6 +741,9 @@ def main():
     if args.command == "preview" and not 1 <= args.limit <= 50:
         preview.error("--limit은 1~50 사이여야 합니다.")
 
+    if args.command == "preview" and args.ai and not args.kakao:
+        preview.error("--ai는 --kakao와 함께 사용하세요.")
+
     try:
         if args.command == "search":
             documents = document_directory(args)
@@ -664,7 +752,9 @@ def main():
             hits, skipped = search_local(args.query, args.db, documents, args.limit)
             print_search_hits(hits, skipped)
         elif args.command == "preview":
-            print_preview(args.db, args.id, document_directory(args), args.limit, kakao=args.kakao)
+            settings = load_settings(args.config, include_ai=args.ai)
+            print_preview(args.db, args.id, document_directory(args, settings), args.limit,
+                          kakao=args.kakao, ai_settings=settings if args.ai else None)
         elif args.command == "show-mail":
             print_json(read_mail(args.db, args.id))
         elif args.command == "check":
