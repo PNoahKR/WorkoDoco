@@ -154,7 +154,10 @@ REQUEST_FORM = re.compile(
     r"부탁|주시기|주십시오|주세요|바랍니다|"
     r"\bplease\b|^(?:submit|respond|reply)\b", re.I
 )
-UNSPECIFIED = re.compile(r"(?:(?:미정|미지정|미확정)(?:입니다)?|없음|추후.*|TBD|TBA|N/A|[-–—])", re.I)
+UNSPECIFIED = re.compile(
+    r"(?:(?:미정|미지정|미확정)(?:\s*입니다)?|(?:해당\s*)?없음|추후.*|"
+    r"(?:별도\s*)?안내\s*예정|확인\s*(?:중|필요)|TBD|TBA|N/A|[-–—])", re.I
+)
 
 
 @dataclass(frozen=True)
@@ -175,7 +178,7 @@ def analyze_work(subject, body, attached_bodies=()):
     requests = []
     assignees = []
     deadlines = []
-    for sentence in candidates:
+    for index, sentence in enumerate(candidates):
         owner = ASSIGNEE.match(sentence)
         due_label = DUE_LABEL.match(sentence)
         if owner:
@@ -189,4 +192,8 @@ def analyze_work(subject, body, attached_bodies=()):
         elif REQUEST_FORM.search(sentence):
             requests.append(sentence)
             deadlines.extend(Evidence(match[0], sentence) for match in DUE_TIME.finditer(sentence))
+        elif requests and candidates[index - 1] == requests[-1]:
+            standalone_due = DUE_TIME.fullmatch(sentence.rstrip(" .。"))
+            if standalone_due:
+                deadlines.append(Evidence(standalone_due[0], sentence))
     return WorkDetails(tuple(requests[:3]), tuple(assignees), tuple(deadlines))

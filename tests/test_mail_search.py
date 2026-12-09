@@ -140,3 +140,35 @@ class MailSearchTest(unittest.TestCase):
     def test_default_index_scope_separates_document_folders(self):
         self.assertNotEqual(search_index_path(self.db_path, None),
                             search_index_path(self.db_path, self.folder))
+
+    def test_work_candidates_require_nearby_body_evidence_even_with_a_matching_filename(self):
+        by_name = self.path("ECM 암호화 아키텍처.md")
+        by_name.write_text("ECM DB 접속 방법과 로그 파일 위치를 안내합니다.", encoding="utf-8")
+        separated = self.path("구성도 설명.md")
+        separated.write_text("암호화 정책을 확인합니다. " + "일반 시스템 설명입니다. " * 24
+                             + "서버 구성도를 작성합니다.", encoding="utf-8")
+        real = self.path("기술 부록.md")
+        real.write_text("ECM의 암복호화 처리 흐름은 다음 구성도에서 확인할 수 있습니다.", encoding="utf-8")
+
+        hits, skipped = search_local(
+            "ECM 암호화 아키텍처",
+            self.db_path, self.folder, index_path=self.index_path, documents_only=True,
+            work_requests=("ECM 암호화 방식에 대한 아키텍쳐 및 구성도 자료를 요청드립니다.",),
+        )
+        self.assertEqual(skipped, [])
+        self.assertEqual([hit.source.path for hit in hits], [real.resolve()])
+        self.assertIn("암복호화", hits[0].excerpt)
+        self.assertIn("구성도", hits[0].excerpt)
+
+    def test_work_candidates_do_not_mix_two_unrelated_requests(self):
+        self.path("시스템 등록 양식.md").write_text(
+            "엔진 ID를 선택한 뒤 엑셀 신청 양식으로 등록합니다.", encoding="utf-8")
+        self.path("스캔 자료.md").write_text(
+            "법인카드 발급 대상과 이미지 마스킹 유형을 정의합니다.", encoding="utf-8")
+        hits, _ = search_local(
+            "법인카드 신청서 XVARM 마스킹 이관",
+            self.db_path, self.folder, index_path=self.index_path, documents_only=True,
+            work_requests=("Subject: XVARM 기능 확인요청", "매니저님 확인 부탁드립니다.",
+                           "법인카드 신청 양식을 회신해 주세요.", "이미지 마스킹과 이관 기능을 확인해 주세요."),
+        )
+        self.assertEqual(hits, [])

@@ -1,14 +1,21 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from datetime import datetime
 from email import policy
 from email.message import EmailMessage
+from io import StringIO
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from mail_agent import open_db
+from mail_agent import kakao_preview_text, main, open_db
+from mail_notifications import KST, send_test_summary
+from mail_search import Hit, Source
+from mail_summary import Evidence, WorkDetails
 
 
 CLI = Path(__file__).resolve().parents[1] / "mail_agent.py"
@@ -62,6 +69,18 @@ class MailPreviewTest(unittest.TestCase):
         self.assertNotIn("이전 정산표", output)
         self.assertEqual(self.db_path.read_bytes(), before)
 
+        kakao = self.preview("--docs", str(docs), "--kakao")
+        headline, body_and_sources = kakao.split("\n", 1)
+        message, sources = body_and_sources.split("\n\n출처 상세\n", 1)
+        self.assertIn(f"({len(message)}/200자)", headline)
+        self.assertEqual(message.splitlines()[:2],
+                         ["요청 · 검수자료 체크리스트 작성", "기한 · 금요일 15:00까지"])
+        self.assertIn("출처 [1] · 검수자료 체크리스트", message)
+        self.assertIn(str(matching.resolve()), sources)
+        self.assertIn("테스트 결과표입니다.", sources)
+        self.assertNotIn(unrelated.name, kakao)
+        self.assertEqual(self.db_path.read_bytes(), before)
+
     def test_attached_forward_uses_original_request(self):
         original = EmailMessage()
         original["Subject"] = "문서 검토"
@@ -82,6 +101,74 @@ class MailPreviewTest(unittest.TestCase):
         self.assertIn("개편 제안서를 검토해 주세요.", output)
         self.assertIn("기한\n  명시된 내용 없음", output)
         self.assertNotIn("자료 공유드립니다.", output)
+
+    def test_kakao_length_keeps_deadline_and_source_when_request_is_long(self):
+        source = Source("문서", "검수자료 확인 절차 " * 16, Path("검수자료.pdf"))
+        hit = Hit(source, "7쪽 구간 2", "검수자료 작성 단계입니다.")
+        details = WorkDetails(
+            ("Subject: 오래된 전달 내용", "검수자료 양식을 작성한 뒤 " * 40 + "제출해 주세요."),
+            (),
+            (Evidence("다음 주 금요일 17:00까지", "다음 주 금요일 17:00까지 회신해 주세요."),),
+        )
+        message, displayed = kakao_preview_text(details, [hit], True)
+        self.assertLessEqual(len(message), 200)
+        request, deadline, citation = message.splitlines()
+        self.assertTrue(request.startswith("요청 · 검수자료"))
+        self.assertTrue(request.endswith("…"))
+        self.assertEqual(deadline, "기한 · 다음 주 금요일 17:00까지")
+        self.assertTrue(citation.startswith("출처 [1] · 검수자료"))
+        self.assertTrue(citation.endswith(" · 7쪽"))
+        self.assertEqual(displayed, [hit])
+
+    def test_kakao_test_notification_sends_preview_text_for_one_fresh_mail(self):
+        docs = self.folder / "docs"
+        docs.mkdir()
+        (docs / "검수자료 체크리스트.md").write_text(
+            "검수자료 체크리스트에는 테스트 결과표를 첨부합니다.", encoding="utf-8")
+        (docs / "검수자료 체크리스트 예전판.md").write_text(
+            "회의 시간과 참석자 명단을 확인합니다.", encoding="utf-8")
+        message = EmailMessage()
+        message["Subject"] = "[테스트] 검수자료 체크리스트"
+        message.set_content("검수자료 체크리스트를 제출해 주세요.\n기한: 금요일 15:00까지")
+        account_id = json.dumps(["pop.example.invalid", 995, "test"])
+        with closing(open_db(self.db_path)) as db, db:
+            db.execute("""
+                INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
+                                      body, summary, first_seen_at, raw_message)
+                VALUES (?, 'test', '', '', ?, '', ?, '', '', ?)
+            """, (account_id, message["Subject"], message.get_content(), message.as_bytes()))
+        preview = self.preview("--kakao", "--docs", str(docs))
+        expected = preview.split("\n", 1)[1].split("\n\n출처 상세", 1)[0]
+        settings = {"POP3_HOST": "pop.example.invalid", "POP3_USER": "test",
+                    "MESSENGER_PROVIDER": "kakao", "KAKAO_REST_API_KEY": "fake",
+                    "KAKAO_LINK_URL": "https://example.invalid"}
+        fixed_clock = lambda: datetime(2026, 12, 9, 10, tzinfo=KST)
+
+        def dispatch(db, account, subject, send, **options):
+            return send_test_summary(db, account, subject, send, clock=fixed_clock, **options)
+
+        args = ["mail_agent.py", "--db", str(self.db_path), "test-notification",
+                "--subject", str(message["Subject"]), "--docs", str(docs), "--after-id"]
+        with (
+            patch("mail_agent.load_settings", return_value=settings),
+            patch("mail_agent.send_test_summary", side_effect=dispatch),
+            patch("mail_kakao.KakaoAccount.access_token", return_value="fake"),
+            patch("mail_kakao.post_form", return_value=(200, {"result_code": 0})) as post,
+        ):
+            with patch("sys.argv", [*args, "1"]), self.assertRaises(SystemExit):
+                main()
+            post.assert_not_called()
+            with patch("sys.argv", [*args, "0"]), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(), 0)
+                self.assertEqual(main(), 0)
+            self.assertIn('"already_sent": true', output.getvalue())
+            post.assert_called_once()
+            payload = json.loads(post.call_args.args[2]["template_object"])
+            self.assertEqual(payload["text"], expected)
+            self.assertIn("출처 [1] · 검수자료 체크리스트", payload["text"])
+            self.assertNotIn("예전판", payload["text"])
+        with closing(sqlite3.connect(self.db_path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'notifications'").fetchone())
 
 
 if __name__ == "__main__":

@@ -38,8 +38,27 @@ COMMON_TERMS = {
     "사용하는", "사용할", "알려줘", "알려주세요", "찾아줘", "찾아주세요", "보여줘",
     "보여주세요", "뭐야", "어떻게", "the", "please",
 }
+REQUEST_STOP_WORDS = COMMON_TERMS | {
+    "아래", "문의", "문의내용", "확인", "확인요청", "부탁", "부탁드리", "부탁드립니다", "내용", "대한",
+    "요청드립니다", "요청드리", "드립니다", "회신", "제출", "확보", "지원", "제공", "작성",
+    "전달", "송부", "송부하오니", "검토", "해당", "있으면", "없으면", "주시기", "주세요",
+    "그것", "만들어서", "제공해주시고", "작성하신", "기능", "처리", "방식", "양식", "안내",
+    "고객사", "담당자", "매니저", "매니저님", "담당", "기한", "까지", "이내", "지난", "오늘", "내일", "위한",
+    "fw", "fwd", "re", "subject", "cc", "from", "to",
+}
+REQUEST_CONCEPTS = (
+    ("마스킹", "비식별", "가림 처리"),
+    ("이관", "마이그레이션", "migration"),
+    ("암호화", "암복호화", "암/복호화", "암·복호화", "encryption"),
+    ("구성도", "아키텍처", "아키텍쳐", "architecture", "데이터 흐름도", "data flow diagram"),
+    ("법인카드", "법인 카드", "corporate card"),
+    ("신청서", "신청 양식", "신청양식", "신청 서식", "application form"),
+)
 WORD = re.compile(r"[가-힣]+|[^\W_가-힣]+")
 HANGUL = re.compile(r"[가-힣]{2,}")
+REQUEST_HEADER = re.compile(r"^(?:subject|from|sent|to|cc|제목|보낸\s*사람|받는\s*사람|참조)\s*[:：]", re.I)
+REQUEST_PARTICLE = re.compile(r"(?:으로부터|으로|에서|에게|께서|까지|에는|에|의|을|를|은|는|이|가|과|와|도)$")
+REQUEST_TIME = re.compile(r"(?:[월화수목금토일]요일|\d+(?:시|분|일|월|년))(?:까지)?$")
 DOCUMENT_REQUEST = re.compile(r"문서|가이드|매뉴얼|메뉴얼|안내서|양식|파일|\b(?:guide|manual|document)\b")
 FOLDER_VERSION = re.compile(r"v(\d+(?:\.\d+){1,3})(?![.\d])", re.I)
 CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -62,6 +81,12 @@ class Hit:
     location: str
     excerpt: str
     duplicate_paths: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class RequestTerms:
+    required: tuple[re.Pattern, ...]
+    optional: tuple[re.Pattern, ...]
 
 
 def normalized(text):
@@ -105,15 +130,28 @@ def read_mail_db(path):
         yield db
 
 
-def read_mail(path, mail_id, *, include_original=False):
+def read_mail(path, mail_id, *, include_original=False, include_work=False):
     with read_mail_db(path) as db:
+        join = ""
+        work = ""
+        if include_work:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_work'").fetchone():
+                join = "LEFT JOIN message_work w ON w.message_id = m.id"
+                work = ", w.requests_json, w.assignees_json, w.deadlines_json"
+            else:
+                work = ", NULL AS requests_json, NULL AS assignees_json, NULL AS deadlines_json"
         original = ""
-        if include_original:
+        if include_original or include_work:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
-            original = ", raw_message" if "raw_message" in columns else ", NULL AS raw_message"
+            if "raw_message" not in columns:
+                original = ", NULL AS raw_message"
+            elif join and not include_original:
+                original = ", CASE WHEN w.message_id IS NULL THEN m.raw_message END AS raw_message"
+            else:
+                original = ", m.raw_message"
         row = db.execute(f"""
-            SELECT id, subject, sender, date_header, first_seen_at, body, summary{original}
-            FROM messages WHERE id = ?
+            SELECT m.id, m.subject, m.sender, m.date_header, m.first_seen_at, m.body, m.summary{original}{work}
+            FROM messages m {join} WHERE m.id = ?
         """, (mail_id,)).fetchone()
     if row is None:
         raise ValueError("지정한 번호의 메일을 찾을 수 없습니다.")
@@ -378,12 +416,84 @@ def match_query(query):
     words = list(dict.fromkeys(word for word in WORD.findall(normalized(query)) if len(word) >= 2))
     words = [word for word in words if word not in COMMON_TERMS] or words
     words = words[:20]
+    return fts_expression(words), words
+
+
+def fts_expression(words):
     # Longer Hangul phrases require adjacent bigrams from the same original word.
     phrases = [f'{{title body}} : "{word}"' for word in words]
     pairs = [" ".join(word[i:i + 2] for i in range(len(word) - 1))
              for word in words if HANGUL.fullmatch(word)]
     phrases.extend(f'{{title_pairs body_pairs}} : "{phrase}"' for phrase in pairs)
-    return " OR ".join(phrases), words
+    return " OR ".join(phrases)
+
+
+def term_pattern(aliases):
+    expressions = []
+    for term in aliases:
+        expression = re.escape(term)
+        if term[0].isascii():
+            expression = rf"(?<![a-z0-9]){expression}(?![a-z0-9])"
+        expressions.append(expression)
+    return re.compile("|".join(expressions), re.I)
+
+
+def request_search_terms(requests):
+    criteria = []
+    query_words = {}
+    for sentence in requests:
+        sentence = normalized(sentence).strip()
+        if REQUEST_HEADER.match(sentence):
+            continue
+        concepts = [(group, pattern) for group in REQUEST_CONCEPTS
+                    if (pattern := term_pattern(group)).search(sentence)]
+        optional = {}
+        for word in WORD.findall(sentence):
+            if word in REQUEST_STOP_WORDS or REQUEST_TIME.fullmatch(word) or word.isdecimal():
+                continue
+            if HANGUL.fullmatch(word):
+                stem = REQUEST_PARTICLE.sub("", word)
+                word = stem if len(stem) >= 2 else word
+            if len(word) >= 2 and word not in REQUEST_STOP_WORDS and not any(
+                pattern.search(word) or any(word in alias for alias in group)
+                for group, pattern in concepts
+            ):
+                optional[word] = None
+        if len(concepts) + len(optional) < 2:
+            continue
+        for group, _ in concepts:
+            for alias in group:
+                query_words.update(dict.fromkeys(word for word in WORD.findall(alias) if len(word) >= 2))
+        query_words.update(optional)
+        criteria.append(RequestTerms(tuple(pattern for _, pattern in concepts),
+                                     tuple(term_pattern((word,)) for word in optional)))
+    return fts_expression(list(query_words)[:120]), criteria
+
+
+def supporting_excerpt(excerpt, criteria):
+    """Find a short body passage that supports one request on its own."""
+    best = None
+    for rule in criteria:
+        required = [list(pattern.finditer(excerpt)) for pattern in rule.required]
+        if not all(required):
+            continue
+        optional = [list(pattern.finditer(excerpt)) for pattern in rule.optional]
+        groups = required + optional
+        starts = sorted({match.start() for matches in groups for match in matches})
+        for start in starts:
+            covered = [
+                any(match.start() >= start and match.end() <= start + 220 for match in matches)
+                for matches in groups
+            ]
+            coverage = sum(covered)
+            if coverage < 2 or not all(covered[:len(required)]):
+                continue
+            if best is None or coverage > best[0]:
+                left = max(0, start - 28)
+                right = start + 245
+                snippet = ("…" if left else "") + excerpt[left:right].strip()
+                best = coverage, snippet + ("…" if right < len(excerpt) else "")
+    return best
 
 
 def short_excerpt(text, words):
@@ -414,15 +524,18 @@ def source_priority(source, document_request, words):
 
 
 def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None,
-                 documents_only=False):
+                 documents_only=False, work_requests=None):
     if not 1 <= limit <= 50:
         raise ValueError("검색 결과 수는 1~50 사이여야 합니다.")
     expression, words = match_query(query)
+    criteria = None
+    if work_requests is not None:
+        expression, criteria = request_search_terms(work_requests)
     if not words and not documents_only:
         raise ValueError("검색할 프로젝트명, 문서명 또는 업무 키워드를 입력하세요.")
     if documents_dir is not None and not documents_dir.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
-    if not words:
+    if not expression:
         return [], []
     mail_db = mail_db.resolve()
     root = documents_dir.resolve() if documents_dir is not None else None
@@ -452,15 +565,20 @@ def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None
             WHERE passages MATCH ? AND (NOT ? OR s.kind = '문서')
             ORDER BY passages.rowid
         """, (expression, documents_only)):
-            text = f"{indexed_sources[source_id]['title']} {excerpt}" if documents_only else excerpt
-            body = normalized(text)
-            body_terms = set(WORD.findall(body))
-            coverage = sum(
-                word in body_terms or (bool(HANGUL.fullmatch(word)) and word in body)
-                for word in words
-            )
-            if documents_only and coverage < min(2, len(words)):
-                continue
+            if criteria is not None:
+                support = supporting_excerpt(excerpt, criteria)
+                if support is None:
+                    continue
+                coverage, excerpt = support
+            else:
+                body = normalized(excerpt)
+                body_terms = set(WORD.findall(body))
+                coverage = sum(
+                    word in body_terms or (bool(HANGUL.fullmatch(word)) and word in body)
+                    for word in words
+                )
+                if documents_only and coverage < min(2, len(words)):
+                    continue
             rank = (-coverage, score)
             if source_id not in best_passages or rank < best_passages[source_id][0]:
                 best_passages[source_id] = (rank, location, excerpt)

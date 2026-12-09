@@ -5,9 +5,23 @@ supported_python() {
     "$1" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1
 }
 
-python=${MAIL_AGENT_PYTHON:-python3}
-if [ -z "${MAIL_AGENT_PYTHON:-}" ] && ! supported_python "$python" && command -v uv >/dev/null 2>&1; then
-    python=$(uv --no-cache python find --managed-python '>=3.11' 2>/dev/null) || python=python3
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python=${MAIL_AGENT_PYTHON:-}
+if [ -z "$python" ]; then
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*)
+            bundled_python="$script_dir/.mail-agent/python/python.exe"
+            if supported_python "$bundled_python"; then
+                python=$bundled_python
+            fi
+            ;;
+    esac
+    if [ -z "$python" ]; then
+        python=python3
+        if ! supported_python "$python" && command -v uv >/dev/null 2>&1; then
+            python=$(uv --no-cache python find --managed-python '>=3.11' 2>/dev/null) || python=python3
+        fi
+    fi
 fi
 
 if ! supported_python "$python"; then
@@ -15,5 +29,4 @@ if ! supported_python "$python"; then
     exit 1
 fi
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec "$python" -X utf8 "$script_dir/mail_agent.py" "$@"

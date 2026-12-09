@@ -3,6 +3,7 @@
 import argparse
 from collections import ChainMap
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
@@ -26,8 +27,8 @@ from mail_notifications import (
     dispatch_due, make_webhook, open_outbox, refresh_unsent_summaries, send_test_summary,
     set_server_baseline,
 )
-from mail_search import display_text, read_mail, search_local
-from mail_summary import analyze_work, summarize
+from mail_search import REQUEST_HEADER, display_text, read_mail, request_search_terms, search_local
+from mail_summary import Evidence, WorkDetails, analyze_work, summarize
 
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
@@ -136,19 +137,23 @@ def forwarded_bodies(mail):
     ]
 
 
-def parse_mail(raw):
+def parse_mail(raw, *, include_work=False):
     mail = BytesParser(policy=policy.default).parsebytes(raw)
     subject = str(mail.get("Subject", "")).strip() or "(제목 없음)"
     body = message_body(mail)
-    return {
+    attached = forwarded_bodies(mail)
+    parsed = {
         "subject": subject,
         "sender": str(mail.get("From", "")),
         "message_id": str(mail.get("Message-ID", "")),
         "date_header": str(mail.get("Date", "")),
         "body": body,
-        "summary": summarize(subject, body, forwarded_bodies(mail)),
+        "summary": summarize(subject, body, attached),
         "trace": str(mail.get("Received", "")),
     }
+    if include_work:
+        parsed["work"] = analyze_work(subject, body, attached)
+    return parsed
 
 
 def received_time(header, trusted_host, first_seen):
@@ -173,6 +178,7 @@ def open_db(path):
     db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
     try:
+        db.execute("PRAGMA foreign_keys = ON")
         db.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY,
@@ -197,10 +203,51 @@ def open_db(path):
                 db.execute("ALTER TABLE messages ADD COLUMN received_at TEXT")
             if "raw_message" not in columns:
                 db.execute("ALTER TABLE messages ADD COLUMN raw_message BLOB")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS message_work (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    requests_json TEXT NOT NULL,
+                    assignees_json TEXT NOT NULL,
+                    deadlines_json TEXT NOT NULL
+                )
+            """)
     except sqlite3.Error:
         db.close()
         raise
     return db
+
+
+def save_work(db, mail_id, details):
+    result = db.execute("""
+        INSERT INTO message_work (message_id, requests_json, assignees_json, deadlines_json)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (message_id) DO UPDATE SET
+            requests_json = excluded.requests_json,
+            assignees_json = excluded.assignees_json,
+            deadlines_json = excluded.deadlines_json
+        WHERE message_work.requests_json != excluded.requests_json
+           OR message_work.assignees_json != excluded.assignees_json
+           OR message_work.deadlines_json != excluded.deadlines_json
+    """, (mail_id, json.dumps(details.requests, ensure_ascii=False),
+          json.dumps([asdict(owner) for owner in details.assignees], ensure_ascii=False),
+          json.dumps([asdict(due) for due in details.deadlines], ensure_ascii=False)))
+    return result.rowcount
+
+
+def work_from_saved_mail(mail):
+    raw = mail["raw_message"]
+    attached = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
+    return analyze_work(mail["subject"], mail["body"], attached)
+
+
+def refresh_work(db):
+    counts = {"reviewed": 0, "updated": 0}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for mail in db.execute("SELECT id, subject, body, raw_message FROM messages ORDER BY id"):
+            counts["reviewed"] += 1
+            counts["updated"] += save_work(db, mail["id"], work_from_saved_mail(mail))
+    return counts
 
 
 def mailbox_uidls(client):
@@ -238,7 +285,8 @@ def sync_mailbox(db, client, account_id, trusted_host=None):
             continue
         _, raw_lines, _ = client.retr(number)
         raw = b"\r\n".join(raw_lines) + b"\r\n"
-        mail = parse_mail(raw)
+        mail = parse_mail(raw, include_work=True)
+        details = mail.pop("work")
         mail.update(
             account_id=account_id,
             uidl=uidl,
@@ -247,7 +295,7 @@ def sync_mailbox(db, client, account_id, trusted_host=None):
             raw_message=raw,
         )
         with db:
-            result = db.execute("""
+            inserted = db.execute("""
                 INSERT INTO messages (
                     account_id, uidl, message_id, sender, subject, date_header, body,
                     summary, first_seen_at, received_at, raw_message
@@ -256,8 +304,11 @@ def sync_mailbox(db, client, account_id, trusted_host=None):
                     :summary, :first_seen_at, :received_at, :raw_message
                 )
                 ON CONFLICT (account_id, uidl) DO NOTHING
-            """, mail)
-        key = "saved" if result.rowcount else "duplicates"
+                RETURNING id
+            """, mail).fetchone()
+            if inserted is not None:
+                save_work(db, inserted["id"], details)
+        key = "saved" if inserted is not None else "duplicates"
         counts[key] += 1
     return counts
 
@@ -384,7 +435,7 @@ def configured_sender(settings):
 
 
 def run_notifications(path, connection, account_id, settings, send, poll_seconds, text_limit=None, *,
-                      new_only=False):
+                      new_only=False, render_mail=None):
     stop = Event()
 
     def collect():
@@ -401,14 +452,17 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
     with closing(open_db(path)) as db:
         open_outbox(db, account_id)
         if new_only:
-            ready = db.execute("SELECT server_baseline_ready FROM notification_accounts WHERE account_id = ?",
-                               (account_id,)).fetchone()[0]
+            revision = 1 if render_mail else 0
+            ready = db.execute("""
+                SELECT server_baseline_ready AND server_baseline_revision >= ?
+                FROM notification_accounts WHERE account_id = ?
+            """, (revision, account_id)).fetchone()[0]
             if not ready:
                 start_after = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE account_id = ?",
                                          (account_id,)).fetchone()[0]
                 with connect_pop3(*connection, ca_file=settings.get("POP3_CA_FILE")) as client:
                     uidls = mailbox_uidls(client)
-                if set_server_baseline(db, account_id, start_after, uidls.values()):
+                if set_server_baseline(db, account_id, start_after, uidls.values(), revision=revision):
                     print(f"최초 발송 기준 저장 완료. 서버에서 확인한 기존 {len(uidls)}통은 발송에서 제외합니다.",
                           flush=True)
         print("자동 수집·알림을 시작합니다. 평일 08:00~19:00(한국 시간), 종료는 Ctrl+C입니다.", flush=True)
@@ -416,7 +470,7 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
         collector.start()
         try:
             while not stop.is_set():
-                counts = dispatch_due(db, account_id, send, text_limit=text_limit)
+                counts = dispatch_due(db, account_id, send, text_limit=text_limit, render_mail=render_mail)
                 if any(counts.values()):
                     print(f"메신저 발송 {counts['sent']}건, 재시도 대기 {counts['retry']}건, "
                           f"영구 실패 {counts['failed']}건", flush=True)
@@ -425,9 +479,9 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
             stop.set()
 
 
-def print_search_hits(hits, skipped):
+def print_search_hits(hits, skipped, *, empty_message="검색과 일치하는 메일이나 문서 구절을 찾지 못했습니다."):
     if not hits:
-        print("검색과 일치하는 메일이나 문서 구절을 찾지 못했습니다.")
+        print(empty_message)
     for number, hit in enumerate(hits, 1):
         source = hit.source
         print(f"[{number}] [{source.kind}] {display_text(source.title)}")
@@ -443,22 +497,99 @@ def print_search_hits(hits, skipped):
         print(f"검색에서 제외된 파일 · {path} · {reason}", file=sys.stderr)
 
 
-def document_directory(args):
-    settings = load_settings(args.config)
+def document_directory(args, settings=None):
+    if settings is None:
+        settings = load_settings(args.config)
     configured = settings.get("MAIL_SEARCH_DOCUMENTS", "").strip()
     return args.docs or (Path(configured).expanduser() if configured else None)
 
 
-def print_preview(db_path, mail_id, documents, limit):
-    mail = read_mail(db_path, mail_id, include_original=True)
-    raw = mail["raw_message"]
-    forwarded = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
-    details = analyze_work(mail["subject"], mail["body"], forwarded)
+def kakao_preview_text(details, hits, documents_searched, limit=TEXT_LIMIT):
+    def clip(text, limit):
+        return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+    requests = []
+    for request in details.requests:
+        if not REQUEST_HEADER.match(request.strip()):
+            request = re.sub(r"^요청(?:\s*사항)?\s*[:：]\s*", "", display_text(request))
+            if request and request not in requests:
+                requests.append(request)
+    specific = [request for request in requests if request_search_terms((request,))[1]]
+    request_text = " / ".join(specific or requests) or "확인된 요청 없음"
+    deadlines = dict.fromkeys(display_text(entry.value) for entry in details.deadlines)
+    deadline_text = clip(" / ".join(deadlines) or "명시 없음", 54)
+    lines = [f"기한 · {deadline_text}"]
+
+    displayed = []
+    source_budget = 78
+    for hit in hits:
+        if hit.source.kind != "문서":
+            continue
+        page = re.match(r"\d+쪽", hit.location)
+        location = page[0] if page else hit.location.removeprefix("문서 ")
+        prefix = f"출처 [{len(displayed) + 1}] · "
+        suffix = f" · {location}"
+        title_limit = min(44, source_budget - len(prefix) - len(suffix) - 1)
+        title = display_text(hit.source.title)
+        if title_limit < min(16, len(title)):
+            break
+        line = prefix + clip(title, title_limit) + suffix
+        lines.append(line)
+        displayed.append(hit)
+        source_budget -= len(line) + 1
+    if documents_searched and not displayed:
+        lines.append("출처 · 근거가 확인된 문서 없음")
+
+    tail = "\n".join(lines)
+    first = "요청 · " + clip(request_text, limit - len("요청 · \n") - len(tail))
+    return f"{first}\n{tail}", displayed
+
+
+def work_notification_material(db_path, mail_id, documents, limit):
+    mail = read_mail(db_path, mail_id, include_work=True)
+    if mail["requests_json"] is None:
+        details = work_from_saved_mail(mail)
+    else:
+        details = WorkDetails(
+            tuple(json.loads(mail["requests_json"])),
+            tuple(Evidence(**entry) for entry in json.loads(mail["assignees_json"])),
+            tuple(Evidence(**entry) for entry in json.loads(mail["deadlines_json"])),
+        )
     hits, skipped = [], []
     if documents is not None:
         subject = mail["subject"] if mail["subject"] != "(제목 없음)" else ""
         query = " ".join((subject, *details.requests))
-        hits, skipped = search_local(query, db_path, documents, limit, documents_only=True)
+        hits, skipped = search_local(query, db_path, documents, limit, documents_only=True,
+                                     work_requests=details.requests)
+    return mail, details, hits, skipped
+
+
+def kakao_mail_renderer(db_path, documents):
+    if documents is not None and not documents.is_dir():
+        raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
+
+    def render(mail_id, limit):
+        _, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3)
+        return kakao_preview_text(details, hits, documents is not None, limit)[0]
+
+    return render
+
+
+def print_preview(db_path, mail_id, documents, limit, *, kakao=False):
+    mail, details, hits, skipped = work_notification_material(db_path, mail_id, documents, limit)
+
+    if kakao:
+        text, displayed = kakao_preview_text(details, hits, documents is not None)
+        print(f"메일 #{mail_id} · 카카오톡 미리보기 ({len(text)}/{TEXT_LIMIT}자)")
+        print(text)
+        if displayed:
+            print("\n출처 상세")
+            for number, hit in enumerate(displayed, 1):
+                print(f"  [{number}] {hit.source.path} · {hit.location}")
+                print(f"      {hit.excerpt}")
+        if documents is None:
+            print("\n문서 폴더를 지정하려면 --docs를 사용하세요.")
+        return
 
     print(f"메일 #{mail_id} · {display_text(mail['subject'])}")
     print(f"요약 · {display_text(mail['summary'])}" if mail["summary"] else "요약 · 저장된 내용 없음")
@@ -475,7 +606,7 @@ def print_preview(db_path, mail_id, documents, limit):
     if documents is None:
         print("  문서 폴더를 지정하려면 --docs를 사용하세요.")
     else:
-        print_search_hits(hits, skipped)
+        print_search_hits(hits, skipped, empty_message="  요청을 뒷받침하는 본문 근거가 있는 문서를 찾지 못했습니다.")
 
 
 def main():
@@ -487,12 +618,16 @@ def main():
     commands.add_parser("check", help="POP3S 로그인과 UIDL 조회만 테스트")
     commands.add_parser("sync", help="설정한 POP3S 계정 한 번 수집")
     commands.add_parser("refresh-summaries", help="저장된 메일의 요약만 다시 계산")
+    commands.add_parser("refresh-work", help="저장된 메일의 요청, 담당자, 기한과 근거 저장")
     commands.add_parser("kakao-connect", help="카카오톡 나에게 보내기 권한 연결")
     tester = commands.add_parser("test-notification", help="고유 제목으로 지정한 메일 한 통만 테스트 발송")
     tester.add_argument("--subject", required=True)
+    tester.add_argument("--after-id", type=int, help="지정한 번호보다 나중에 저장된 메일만 테스트")
+    tester.add_argument("--docs", type=Path, help="카카오톡 알림의 출처를 검색할 문서 폴더")
     runner = commands.add_parser("run", help="POP3S 주기 수집과 업무시간 메신저 알림")
     runner.add_argument("--poll-seconds", type=int, default=120)
     runner.add_argument("--new-only", action="store_true", help="최초 실행 시 서버에 있던 메일을 알림에서 제외")
+    runner.add_argument("--docs", type=Path, help="카카오톡 알림의 출처를 검색할 문서 폴더")
     listing = commands.add_parser("list", help="저장된 요약 출력")
     listing.add_argument("--account")
     listing.add_argument("--limit", type=int, default=20)
@@ -506,13 +641,16 @@ def main():
     preview.add_argument("id", type=int)
     preview.add_argument("--docs", type=Path, help="검색할 사내 문서 폴더")
     preview.add_argument("--limit", type=int, default=3, help="관련 문서 후보 개수")
+    preview.add_argument("--kakao", action="store_true", help="카카오톡 200자 알림을 발송 없이 미리보기")
     args = parser.parse_args()
     if args.db is None:
-        args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview") else DEFAULT_DB
+        args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview", "refresh-work") else DEFAULT_DB
     if args.command == "list" and args.limit < 1:
         listing.error("--limit은 양수여야 합니다.")
     if args.command == "run" and args.poll_seconds < 1:
         runner.error("--poll-seconds는 양수여야 합니다.")
+    if args.command == "test-notification" and args.after_id is not None and args.after_id < 0:
+        tester.error("--after-id는 0 이상이어야 합니다.")
     if args.command == "search" and not 1 <= args.limit <= 50:
         search.error("--limit은 1~50 사이여야 합니다.")
     if args.command == "preview" and not 1 <= args.limit <= 50:
@@ -526,7 +664,7 @@ def main():
             hits, skipped = search_local(args.query, args.db, documents, args.limit)
             print_search_hits(hits, skipped)
         elif args.command == "preview":
-            print_preview(args.db, args.id, document_directory(args), args.limit)
+            print_preview(args.db, args.id, document_directory(args), args.limit, kakao=args.kakao)
         elif args.command == "show-mail":
             print_json(read_mail(args.db, args.id))
         elif args.command == "check":
@@ -548,22 +686,31 @@ def main():
             settings = load_settings(args.config)
             connection, account_id = pop3_settings(settings)
             send, text_limit = configured_sender(settings)
+            render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
-                              new_only=args.new_only)
+                              new_only=args.new_only or render_mail is not None, render_mail=render_mail)
         elif args.command == "test-notification":
             if not args.db.is_file():
                 raise ValueError("테스트 메일을 수집한 기존 SQLite DB 경로를 지정하세요.")
             settings = load_settings(args.config)
             _, _, _, account_id = pop3_identity(settings)
             send, text_limit = configured_sender(settings)
+            render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None
             with closing(open_db(args.db)) as db:
-                counts = send_test_summary(db, account_id, args.subject, send, text_limit=text_limit)
+                counts = send_test_summary(db, account_id, args.subject, send, text_limit=text_limit,
+                                           render_mail=render_mail, after_id=args.after_id)
             print_json(counts)
         elif args.command == "refresh-summaries":
             if not args.db.is_file():
                 raise ValueError("요약을 갱신할 기존 SQLite DB 경로를 지정하세요.")
             with closing(open_db(args.db)) as db:
                 counts = refresh_summaries(db)
+            print_json(counts)
+        elif args.command == "refresh-work":
+            if not args.db.is_file():
+                raise ValueError("업무 항목을 저장할 기존 SQLite DB 경로를 지정하세요.")
+            with closing(open_db(args.db)) as db:
+                counts = refresh_work(db)
             print_json(counts)
         else:
             with closing(open_db(args.db)) as db:

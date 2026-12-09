@@ -6,7 +6,10 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from mail_agent import open_db, received_time
-from mail_notifications import KST, dispatch_due, make_webhook, open_outbox, send_test_summary, set_server_baseline
+from mail_notifications import (
+    KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
+    send_test_summary, set_server_baseline,
+)
 
 
 def local(day, hour, minute=0):
@@ -167,3 +170,44 @@ class NotificationsTest(unittest.TestCase):
             self.assertEqual(self.dispatch(local(30, 8), restarted)["sent"], 1)
         self.assertEqual(self.send.call_args.args[1], "아침 메일 요약 · 1건\n• 요약 new-after-hours")
         self.assertEqual(self.send.call_count, 2)
+
+    def test_work_format_cuts_over_once_without_rewriting_an_existing_job(self):
+        open_outbox(self.db, "account")
+        self.assertTrue(set_server_baseline(self.db, "account", 0, ["old"]))
+        self.insert("already-stored", local(30, 9))
+        queue_summaries(self.db, "account", local(30, 9))
+        legacy = self.db.execute("SELECT id, text FROM notifications").fetchone()
+
+        self.assertTrue(set_server_baseline(self.db, "account", 1, ["existing-server"], revision=1))
+        self.assertFalse(set_server_baseline(self.db, "account", 5, ["later"], revision=1))
+        self.insert("existing-server", local(30, 9))
+        self.insert("later", local(30, 9))
+        renderer = Mock(return_value="요청 · 검수자료 제출\n기한 · 금요일")
+        queue_summaries(self.db, "account", local(30, 9), 200, render_mail=renderer)
+        renderer.assert_called_once_with(3, 200)
+        refresh_unsent_summaries(self.db)
+        old = self.db.execute("SELECT text, status FROM notifications WHERE id = ?", (legacy["id"],)).fetchone()
+        self.assertEqual(tuple(old), (legacy["text"], "skipped"))
+        count = dispatch_due(self.db, "account", self.send, clock=lambda: local(30, 9),
+                             text_limit=200, render_mail=renderer)
+        self.assertEqual(count["sent"], 1)
+        self.assertEqual(self.send.call_args.args[1], renderer.return_value)
+
+    def test_kakao_digest_keeps_each_request_deadline_and_source_within_limit(self):
+        open_outbox(self.db, "account")
+        for uidl in ("one", "two", "three", "four"):
+            self.insert(uidl, local(27, 19))
+
+        def render(mail_id, limit):
+            text = f"요청 · {mail_id}번 정산 자료 확인\n기한 · 금요일 15시까지\n출처 [1] · 정산 절차 · 7쪽"
+            return text + ("가" * (limit - len(text)) if mail_id == 4 else "")
+
+        counts = dispatch_due(self.db, "account", self.send, clock=lambda: local(30, 8),
+                             text_limit=200, render_mail=render)
+        self.assertEqual(counts["sent"], 2)
+        messages = [call.args[1] for call in self.send.call_args_list]
+        self.assertTrue(all(len(message) <= 200 for message in messages))
+        for mail_id in (1, 2, 3, 4):
+            self.assertTrue(any(f"요청 · {mail_id}번" in message for message in messages))
+        self.assertEqual(sum(message.count("기한 · 금요일 15시까지") for message in messages), 4)
+        self.assertEqual(sum(message.count("출처 [1] · 정산 절차 · 7쪽") for message in messages), 4)

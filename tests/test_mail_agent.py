@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stdout
+from datetime import datetime
 from email import policy
 from email.message import EmailMessage
 from io import StringIO
@@ -10,7 +11,11 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from mail_agent import DemoMailbox, connect_pop3, list_messages, main, open_db, refresh_summaries, sync_mailbox
+from mail_agent import (
+    DemoMailbox, configured_sender, connect_pop3, kakao_mail_renderer, list_messages, main, open_db,
+    print_preview, refresh_summaries, refresh_work, sync_mailbox,
+)
+from mail_notifications import KST, dispatch_due, open_outbox
 from mail_summary import summarize
 
 
@@ -103,6 +108,88 @@ class MailAgentTest(unittest.TestCase):
         self.assertEqual(row["raw_message"], raw + b"\r\n")
         self.assertIn("결과표를 12월 7일까지 제출해 주세요.", row["summary"])
         self.assertNotIn("5678", row["summary"])
+        work = self.db.execute("SELECT * FROM message_work").fetchone()
+        self.assertEqual(json.loads(work["requests_json"]), ["결과표를 12월 7일까지 제출해 주세요."])
+        self.assertEqual(json.loads(work["assignees_json"]), [])
+        self.assertEqual(json.loads(work["deadlines_json"]), [
+            {"value": "12월 7일까지", "sentence": "결과표를 12월 7일까지 제출해 주세요."},
+        ])
+
+    def test_standalone_deadline_is_saved_and_sent_in_automatic_kakao_notification(self):
+        account = "test"
+        request = "XTORM API 가이드 확인해 주세요"
+        due = "금요일 15:00까지"
+        workday = datetime(2026, 12, 9, 10, tzinfo=KST)
+        mailbox = {}
+        for number, body in enumerate((f"{request}\n{due}", request,
+                                       f"{request}\n금요일 15:00까지 사무실 공사 예정입니다."), 1):
+            message = EmailMessage()
+            message["Subject"] = f"기한 추출 확인 {number}"
+            message.set_content(body)
+            mailbox[number] = (f"deadline-{number}", message.as_bytes(policy=policy.SMTP).rstrip(b"\r\n"))
+
+        open_outbox(self.db, account)
+        with patch("mail_agent.datetime", wraps=datetime) as mail_clock:
+            mail_clock.now.return_value = workday
+            self.assertEqual(sync_mailbox(self.db, TestMailbox(mailbox), account)["saved"], 3)
+        rows = self.db.execute("SELECT requests_json, deadlines_json FROM message_work ORDER BY message_id")
+        self.assertEqual([(json.loads(row[0]), json.loads(row[1])) for row in rows], [
+            ([request], [{"value": due, "sentence": due}]), ([request], []), ([request], []),
+        ])
+        settings = {"MESSENGER_PROVIDER": "kakao", "KAKAO_REST_API_KEY": "fake",
+                    "KAKAO_LINK_URL": "https://example.invalid"}
+        with (
+            patch("mail_kakao.KakaoAccount.access_token", return_value="fake"),
+            patch("mail_kakao.post_form", return_value=(200, {"result_code": 0})) as post,
+        ):
+            send, limit = configured_sender(settings)
+            counts = dispatch_due(self.db, account, send, clock=lambda: workday, text_limit=limit,
+                                  render_mail=kakao_mail_renderer(self.db_path, None))
+        self.assertEqual(counts["sent"], 3)
+        texts = [json.loads(call.args[2]["template_object"])["text"] for call in post.call_args_list]
+        self.assertCountEqual([text.splitlines()[:2] for text in texts], [
+            [f"요청 · {request}", f"기한 · {due}"],
+            [f"요청 · {request}", "기한 · 명시 없음"],
+            [f"요청 · {request}", "기한 · 명시 없음"],
+        ])
+
+    def test_refresh_work_stores_explicit_values_and_preserves_source_mail(self):
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
+                                      body, summary, first_seen_at)
+                VALUES ('test', ?, '', 'example@example.invalid', 'Re: 검수', '2026-12-09', ?, '', '')
+            """, [
+                ("explicit", "검수자료를 금요일 15시까지 제출해 주세요.\n담당자: 김유진\n"
+                             "> 담당자: 이전 담당자\n> 목요일까지 회신해 주세요."),
+                ("unspecified", "검수자료를 확인해 주세요.\n담당자: 미정입니다.\n기한: 별도 안내 예정"),
+            ])
+        original = self.db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+        self.assertEqual(refresh_work(self.db), {"reviewed": 2, "updated": 2})
+        stored = self.db.execute("SELECT * FROM message_work ORDER BY message_id").fetchall()
+        self.assertEqual(json.loads(stored[0]["assignees_json"]),
+                         [{"value": "김유진", "sentence": "담당자: 김유진"}])
+        self.assertEqual(json.loads(stored[0]["deadlines_json"]), [
+            {"value": "금요일 15시까지", "sentence": "검수자료를 금요일 15시까지 제출해 주세요."},
+        ])
+        self.assertEqual(json.loads(stored[1]["assignees_json"]), [])
+        self.assertEqual(json.loads(stored[1]["deadlines_json"]), [])
+        self.assertEqual(refresh_work(self.db), {"reviewed": 2, "updated": 0})
+        self.assertEqual(self.db.execute("SELECT * FROM messages ORDER BY id").fetchall(), original)
+        output = StringIO()
+        with patch("mail_agent.work_from_saved_mail", side_effect=AssertionError), redirect_stdout(output):
+            print_preview(self.db_path, 1, None, 3)
+        self.assertIn("김유진 · 근거: 담당자: 김유진", output.getvalue())
+        self.assertNotIn("이전 담당자", output.getvalue())
+
+    def test_ingest_rolls_back_when_work_storage_fails(self):
+        mailbox = TestMailbox({1: ("first", self.sample)})
+        with patch("mail_agent.save_work", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            sync_mailbox(self.db, mailbox, "a")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+        self.assertEqual(sync_mailbox(self.db, mailbox, "a")["saved"], 1)
+        self.assertEqual(sync_mailbox(self.db, mailbox, "a")["duplicates"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM message_work").fetchone()[0], 1)
 
     def test_refresh_uses_legacy_body_and_preserves_original_and_metadata(self):
         raw = self.sample

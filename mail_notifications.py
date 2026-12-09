@@ -26,7 +26,8 @@ def open_outbox(db, account_id):
         CREATE TABLE IF NOT EXISTS notification_accounts (
             account_id TEXT PRIMARY KEY,
             start_after INTEGER NOT NULL,
-            server_baseline_ready INTEGER NOT NULL DEFAULT 0
+            server_baseline_ready INTEGER NOT NULL DEFAULT 0,
+            server_baseline_revision INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS notification_baseline_uidls (
             account_id TEXT NOT NULL,
@@ -42,7 +43,8 @@ def open_outbox(db, account_id):
             attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt INTEGER NOT NULL DEFAULT 0,
             last_result TEXT,
-            text_limit INTEGER
+            text_limit INTEGER,
+            body_format TEXT NOT NULL DEFAULT 'summary'
         );
         CREATE INDEX IF NOT EXISTS notifications_due
             ON notifications(account_id, status, next_attempt);
@@ -56,23 +58,27 @@ def open_outbox(db, account_id):
         columns = {row["name"] for row in db.execute("PRAGMA table_info(notifications)")}
         if "text_limit" not in columns:
             db.execute("ALTER TABLE notifications ADD COLUMN text_limit INTEGER")
+        if "body_format" not in columns:
+            db.execute("ALTER TABLE notifications ADD COLUMN body_format TEXT NOT NULL DEFAULT 'summary'")
         account_columns = {row["name"] for row in db.execute("PRAGMA table_info(notification_accounts)")}
         if "server_baseline_ready" not in account_columns:
             db.execute("ALTER TABLE notification_accounts ADD COLUMN server_baseline_ready INTEGER NOT NULL DEFAULT 0")
+        if "server_baseline_revision" not in account_columns:
+            db.execute("ALTER TABLE notification_accounts ADD COLUMN server_baseline_revision INTEGER NOT NULL DEFAULT 0")
         db.execute("""
             INSERT OR IGNORE INTO notification_accounts (account_id, start_after)
             SELECT ?, COALESCE(MAX(id), 0) FROM messages WHERE account_id = ?
         """, (account_id, account_id))
 
 
-def set_server_baseline(db, account_id, start_after, uidls):
+def set_server_baseline(db, account_id, start_after, uidls, *, revision=0):
     with db:
         db.execute("BEGIN IMMEDIATE")
         updated = db.execute("""
             UPDATE notification_accounts
-            SET start_after = ?, server_baseline_ready = 1
-            WHERE account_id = ? AND server_baseline_ready = 0
-        """, (start_after, account_id))
+            SET start_after = ?, server_baseline_ready = 1, server_baseline_revision = ?
+            WHERE account_id = ? AND (server_baseline_ready = 0 OR server_baseline_revision < ?)
+        """, (start_after, revision, account_id, revision))
         if not updated.rowcount:
             return False
         db.executemany("INSERT OR IGNORE INTO notification_baseline_uidls VALUES (?, ?)",
@@ -101,7 +107,7 @@ def notification_text(kind, group, text_limit=None):
 
 
 def send_test_summary(db, account_id, subject, send, clock=lambda: datetime.now(timezone.utc), *,
-                      text_limit=None):
+                      text_limit=None, render_mail=None, after_id=None):
     if not during_work_hours(clock()):
         raise ValueError("테스트 발송은 평일 08:00 이상 19:00 미만(한국 시간)에 실행하세요.")
     rows = db.execute("""
@@ -114,9 +120,12 @@ def send_test_summary(db, account_id, subject, send, clock=lambda: datetime.now(
     if len(rows) > 1:
         raise ValueError("같은 제목의 메일이 여러 통 있습니다. 새 고유 제목으로 테스트하세요.")
     row = rows[0]
+    if after_id is not None and row["id"] <= after_id:
+        raise ValueError("지정한 수집 기준보다 이전 메일입니다. 새 고유 제목의 테스트 메일을 보내고 sync를 실행하세요.")
     if not row["has_original"]:
         raise ValueError("이 메일에는 원본 MIME이 없습니다. 새 고유 제목의 메일을 보내고 sync를 실행하세요.")
 
+    text = render_mail(row["id"], text_limit) if render_mail else notification_text("individual", rows, text_limit)
     db.execute("""
         CREATE TABLE IF NOT EXISTS test_notifications (
             message_row_id INTEGER PRIMARY KEY,
@@ -145,7 +154,7 @@ def send_test_summary(db, account_id, subject, send, clock=lambda: datetime.now(
         raise ValueError("업무시간이 끝났습니다. 다음 평일에 다시 실행하세요.")
 
     try:
-        status, _ = send(notification_id, notification_text("individual", rows, text_limit))
+        status, _ = send(notification_id, text)
     except (OSError, http.client.HTTPException) as error:
         raise ValueError("테스트 발송 응답을 확인할 수 없습니다. 메신저 수신함을 확인하세요.") from error
     if 200 <= status < 300:
@@ -167,8 +176,10 @@ def refresh_unsent_summaries(db):
     if not columns:
         return
     limit_field = "text_limit" if "text_limit" in columns else "NULL AS text_limit"
+    summary_only = "AND body_format = 'summary'" if "body_format" in columns else ""
     for notification in db.execute(f"""
         SELECT id, kind, {limit_field} FROM notifications WHERE status = 'pending' AND attempts = 0
+        {summary_only}
     """).fetchall():
         group = db.execute("""
             SELECT m.summary FROM notification_messages AS nm
@@ -181,7 +192,26 @@ def refresh_unsent_summaries(db):
                         notification["id"]))
 
 
-def queue_summaries(db, account_id, now, text_limit=None):
+def work_digest_batches(rows, render_mail, text_limit):
+    budget = text_limit - len(f"아침 메일 요약 · {DIGEST_SIZE}건\n")
+    group, messages = [], []
+    remaining = budget
+    for row in rows:
+        text = render_mail(row["id"], budget)
+        size = len(text) + (2 if messages else 0)
+        if messages and (size > remaining or len(group) == DIGEST_SIZE):
+            yield group, f"아침 메일 요약 · {len(group)}건\n" + "\n\n".join(messages)
+            group, messages = [], []
+            remaining = budget
+            size = len(text)
+        group.append(row)
+        messages.append(text)
+        remaining -= size
+    if messages:
+        yield group, f"아침 메일 요약 · {len(group)}건\n" + "\n\n".join(messages)
+
+
+def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None):
     if not during_work_hours(now):
         return
     local_date = now.astimezone(KST).date()
@@ -208,21 +238,30 @@ def queue_summaries(db, account_id, now, text_limit=None):
             else:
                 digest.append(row)
 
-        def enqueue(kind, group):
+        def enqueue(kind, group, text):
             notification_id = uuid4().hex
-            db.execute("INSERT INTO notifications (id, account_id, kind, text, text_limit) "
-                       "VALUES (?, ?, ?, ?, ?)",
-                       (notification_id, account_id, kind, notification_text(kind, group, text_limit),
-                        text_limit))
+            db.execute("""
+                INSERT INTO notifications (id, account_id, kind, text, text_limit, body_format)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (notification_id, account_id, kind, text, text_limit,
+                  "kakao_work" if render_mail else "summary"))
             db.executemany("INSERT INTO notification_messages VALUES (?, ?)",
                            [(row["id"], notification_id) for row in group])
 
-        digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
-        for offset in range(0, len(digest), digest_size):
-            group = digest[offset:offset + digest_size]
-            enqueue("digest", group)
+        if render_mail:
+            for group, text in work_digest_batches(digest, render_mail, text_limit):
+                enqueue("digest", group, text)
+        else:
+            digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
+            for offset in range(0, len(digest), digest_size):
+                group = digest[offset:offset + digest_size]
+                enqueue("digest", group, notification_text("digest", group, text_limit))
         for row in individual:
-            enqueue("individual", [row])
+            if render_mail:
+                text = render_mail(row["id"], text_limit)
+            else:
+                text = notification_text("individual", [row], text_limit)
+            enqueue("individual", [row], text)
 
 
 def claim_notification(db, account_id, now):
@@ -288,8 +327,9 @@ def make_webhook(url, *, ca_file=None, flow_token=None):
     return send
 
 
-def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc), *, text_limit=None):
-    queue_summaries(db, account_id, clock(), text_limit)
+def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc), *, text_limit=None,
+                 render_mail=None):
+    queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail)
     counts = {"sent": 0, "retry": 0, "failed": 0}
     for _ in range(20):
         now = clock()
