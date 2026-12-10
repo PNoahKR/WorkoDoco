@@ -41,11 +41,11 @@ def seed_dr_preview(db_path):
 class OllamaPreviewTest(unittest.TestCase):
     def setUp(self):
         scratch = Path(self.enterContext(TemporaryDirectory()))
-        db_path = scratch / "ollama.sqlite3"
-        mail_id = seed_dr_preview(db_path)
+        self.db_path = scratch / "ollama.sqlite3"
+        mail_id = seed_dr_preview(self.db_path)
         config = scratch / "preview.toml"
         config.write_text('[ai]\nprovider = "ollama"\nport = 11435\n', encoding="utf-8")
-        self.args = ["mail-agent", "--db", str(db_path), "--config", str(config),
+        self.args = ["mail-agent", "--db", str(self.db_path), "--config", str(config),
                      "preview", str(mail_id), "--kakao"]
         self.enterContext(patch.dict("os.environ", {"OPENAI_API_KEY": "fake-openai-key"}, clear=True))
         self.enterContext(patch("mail_agent.LOCAL_ENV", scratch / ".env"))
@@ -67,6 +67,13 @@ class OllamaPreviewTest(unittest.TestCase):
         self.response.read.return_value = json.dumps({
             "done": True, "done_reason": "stop", "message": {"content": json.dumps(brief)},
         }).encode()
+
+    def use_case(self, number):
+        fixture = Path(__file__).with_name("fixtures") / "ollama-preview-cases.json"
+        case = json.loads(fixture.read_text(encoding="utf-8"))[number - 1]
+        with closing(open_db(self.db_path)) as db, db:
+            db.execute("UPDATE messages SET subject = ?, body = ? WHERE id = 1",
+                       (case["subject"], "\n".join(case["body"])))
 
     def test_ollama_preview_preserves_evidence_schedule_and_condition(self):
         baseline, _ = self.preview()
@@ -97,6 +104,32 @@ class OllamaPreviewTest(unittest.TestCase):
         self.assertFalse(payload["think"])
         self.assertNotIn("fake-private", payload["messages"][-1]["content"])
         self.openai.assert_not_called()
+
+    def test_ollama_preserves_all_parts_of_a_multiline_schedule(self):
+        self.use_case(1)
+        schedule = "작업 일정: 한국 시간 시작: 12월 15일 01:00 종료: 12월 15일 05:00"
+        self.respond({**DR_BRIEF, "schedule": ""})
+        preview, errors = self.preview("--ai")
+
+        self.assertEqual(errors, "")
+        card, _, evidence = preview.partition("\n\nAI 요약 원문 근거\n")
+        self.assertIn(schedule, card)
+        self.assertIn(DR_BRIEF["condition"], card)
+        self.assertIn(DR_BRIEF["evidence"], evidence)
+        fields = json.loads(self.ollama.return_value.request.call_args.args[2])["format"]["properties"]
+        self.assertIn(schedule, fields["schedule"]["enum"])
+        self.assertNotIn("시작: 12월 15일 01:00", fields["schedule"]["enum"])
+
+    def test_ollama_chooses_publication_fact_for_an_announcement(self):
+        self.use_case(3)
+        publication = "업무 자료실에 검수 체크리스트 개정본을 게시했습니다."
+        self.respond({"evidence": publication, "schedule": "", "condition": "", "confirmation": ""})
+        preview, errors = self.preview("--ai")
+
+        self.assertEqual(errors, "")
+        self.assertIn(f"- {publication}", preview.partition("\n\nAI 요약 원문 근거\n")[0])
+        fields = json.loads(self.ollama.return_value.request.call_args.args[2])["format"]["properties"]
+        self.assertEqual(fields["evidence"]["enum"], [publication])
 
     def test_ollama_errors_keep_the_rule_based_preview(self):
         baseline, _ = self.preview()
