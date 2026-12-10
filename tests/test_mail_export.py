@@ -87,7 +87,7 @@ class MailExportTest(unittest.TestCase):
         result = self.save()
 
         self.assertIsNone(result["eml"])
-        self.assertEqual(Path(result["work_folder"]), self.folder / "team-work" / "work-QA-42")
+        self.assertEqual(Path(result["work_folder"]), (self.folder / "team-work" / "work-QA-42").resolve())
         text = Path(result["text"])
         self.assertIn("2026-12-08T03:00:00Z", text.read_text(encoding="utf-8"))
         self.assertEqual(list(text.parent.iterdir()), [text])

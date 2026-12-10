@@ -83,7 +83,7 @@ WorkoDoco를 실행하면 회사 메일함을 연결하고 새 메일을 수집�
 
 ## ECM 설치 전 작업 순서
 
-다른 환경에서 이어갈 기준은 `feature/mail-agent-mvp`의 `e32fe25`다. 이 커밋에는 회사 테스트 메일함의 카카오톡 파일럿 기록이 들어 있다. 아침 묶음 분할, `save-work`, TOML 초기 설정과 무인 실행용 `.env` 지원도 반영돼 있다.
+다른 환경에서는 기본 브랜치 `main`의 최신 커밋부터 이어간다. 회사 테스트 메일함의 카카오톡 파일럿 기록은 `e32fe25`에 들어 있다. 아침 묶음 분할, `save-work`, TOML 초기 설정과 무인 실행용 `.env` 지원도 반영돼 있다.
 
 | 우선순위 | 작업 | 완료 기준 |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ WorkoDoco를 실행하면 회사 메일함을 연결하고 새 메일을 수집�
 
 ### 다른 환경에서 시작하기
 
-`feature/mail-agent-mvp`를 체크아웃하고 프로젝트 루트에서 `python -m unittest discover -s tests -v`를 실행한다. 사용 중인 Python 실행 명령이 `python3` 또는 `py -3`이면 그 명령으로 바꾼다. 이어서 README의 [샘플 메일 실행](../README.md#샘플-메일로-시작하기)을 사용한다. 미리보기와 `save-work`에는 샘플을 생성한 SQLite 파일을 `--db`로 명시한다.
+`main`을 체크아웃하고 프로젝트 루트에서 `python -m unittest discover -s tests -v`를 실행한다. 사용 중인 Python 실행 명령이 `python3` 또는 `py -3`이면 그 명령으로 바꾼다. 이어서 README의 [샘플 메일 실행](../README.md#샘플-메일로-시작하기)을 사용한다. 미리보기와 `save-work`에는 샘플을 생성한 SQLite 파일을 `--db`로 명시한다.
 
 초기 설정은 저장소의 `mail_agent.example.toml`을 복사해 각 환경에서 작성한다. `.env`, `mail_agent.local.toml`, 메일 DB와 카카오 인증 DB는 넘겨받지 않아도 1순위 작업을 시작할 수 있다. 사내 서버 운영과 PostgreSQL 이전은 테스트 환경과 운영 요구가 확정된 뒤 진행한다.
 
