@@ -20,3 +20,6 @@ username = "test@example.com"
 
 # [rag]
 # documents_dir = "/path/to/업무자료"
+
+# [work]
+# root = ".mail-agent/work"

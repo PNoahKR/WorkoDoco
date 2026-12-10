@@ -81,6 +81,7 @@ class Hit:
     location: str
     excerpt: str
     duplicate_paths: tuple[Path, ...] = ()
+    file_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ def read_mail_db(path):
         yield db
 
 
-def read_mail(path, mail_id, *, include_original=False, include_work=False):
+def read_mail(path, mail_id, *, include_original=False, include_work=False, include_receipt=False):
     with read_mail_db(path) as db:
         join = ""
         work = ""
@@ -141,8 +142,14 @@ def read_mail(path, mail_id, *, include_original=False, include_work=False):
             else:
                 work = ", NULL AS requests_json, NULL AS assignees_json, NULL AS deadlines_json"
         original = ""
-        if include_original or include_work:
+        receipt = ""
+        if include_original or include_work or include_receipt:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(messages)")}
+        if include_receipt:
+            account = "m.account_id" if "account_id" in columns else "NULL AS account_id"
+            received = "m.received_at" if "received_at" in columns else "NULL AS received_at"
+            receipt = f", {account}, {received}"
+        if include_original or include_work:
             if "raw_message" not in columns:
                 original = ", NULL AS raw_message"
             elif join and not include_original:
@@ -150,7 +157,8 @@ def read_mail(path, mail_id, *, include_original=False, include_work=False):
             else:
                 original = ", m.raw_message"
         row = db.execute(f"""
-            SELECT m.id, m.subject, m.sender, m.date_header, m.first_seen_at, m.body, m.summary{original}{work}
+            SELECT m.id, m.subject, m.sender, m.date_header, m.first_seen_at, m.body, m.summary
+                   {original}{work}{receipt}
             FROM messages m {join} WHERE m.id = ?
         """, (mail_id,)).fetchone()
     if row is None:
@@ -596,18 +604,20 @@ def search_local(query, mail_db, documents_dir=None, limit=5, *, index_path=None
         row = indexed_sources[source_id]
         source = Source(row["kind"], row["title"], Path(row["path"]), row["mail_id"], row["sender"], row["date"])
         priority, version = source_priority(source, document_request, words)
-        ranked_hits.append(((priority, coverage, score, version), source, row["content_hash"], location, excerpt))
+        file_sha256 = row["file_hash"].rsplit(":", 1)[-1] if row["file_hash"] else None
+        ranked_hits.append(((priority, coverage, score, version), source, row["content_hash"],
+                            location, excerpt, file_sha256))
     ranked_hits.sort(key=lambda item: item[0])
     hits = []
     shown_content = set()
-    for _, source, content_hash, location, excerpt in ranked_hits:
+    for _, source, content_hash, location, excerpt, file_sha256 in ranked_hits:
         alternatives = ()
         if content_hash:
             if content_hash in shown_content:
                 continue
             shown_content.add(content_hash)
             alternatives = tuple(sorted(path for path in duplicate_sources[content_hash] if path != source.path))
-        hits.append(Hit(source, location, short_excerpt(excerpt, words), alternatives))
+        hits.append(Hit(source, location, short_excerpt(excerpt, words), alternatives, file_sha256))
         if len(hits) == limit:
             break
     return hits, skipped

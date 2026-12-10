@@ -23,6 +23,7 @@ from threading import Event, Thread
 import tomllib
 
 from mail_ai import redact_excerpt, request_brief
+from mail_export import save_work_folder
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
 from mail_notifications import (
     dispatch_due, make_webhook, open_outbox, refresh_unsent_summaries, send_test_summary,
@@ -34,6 +35,7 @@ from mail_summary import Evidence, WorkDetails, analyze_work, relevant_excerpts,
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
 GROUPWARE_DB = Path(".mail-agent") / "groupware-test.sqlite3"
+DEFAULT_WORK_ROOT = Path(".mail-agent") / "work"
 LOCAL_CONFIG = Path("mail_agent.local.toml")
 LOCAL_ENV = Path(".env")
 AI_ENV_KEYS = {"OPENAI_API_KEY", "OPENAI_MODEL"}
@@ -58,6 +60,9 @@ CONFIG_FIELDS = {
     },
     "rag": {
         "documents_dir": ("MAIL_SEARCH_DOCUMENTS", str),
+    },
+    "work": {
+        "root": ("MAIL_WORK_ROOT", str),
     },
 }
 
@@ -94,7 +99,7 @@ def load_settings(config_path=None, environ=None, *, include_ai=False):
             raise ValueError("지정한 설정 파일을 찾을 수 없습니다.") from error
         for name, entries in sections.items():
             if name not in CONFIG_FIELDS or not isinstance(entries, dict):
-                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag] 표를 사용할 수 있습니다.")
+                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag], [work] 표를 사용할 수 있습니다.")
             for key, value in entries.items():
                 field = CONFIG_FIELDS[name].get(key)
                 if field is None or type(value) is not field[1]:
@@ -630,6 +635,28 @@ def work_notification_material(db_path, mail_id, documents, limit, *, include_or
     return mail, details, hits, skipped
 
 
+def select_work_documents(args, settings):
+    selections = {}
+    for paths, copy in ((args.reference, False), (args.copy, True)):
+        for path in paths:
+            path = path.expanduser().resolve()
+            if path in selections and selections[path] != copy:
+                raise ValueError(f"한 문서에는 --reference와 --copy 중 하나만 지정하세요. {path}")
+            selections[path] = copy
+    if not selections:
+        return []
+
+    documents = document_directory(args, settings)
+    if documents is None:
+        raise ValueError("선택한 문서를 확인하려면 --docs 또는 [rag].documents_dir을 지정하세요.")
+    _, _, hits, _ = work_notification_material(args.db, args.id, documents, 50)
+    by_path = {hit.source.path: hit for hit in hits}
+    for path in selections:
+        if path not in by_path:
+            raise ValueError(f"관련 문서의 대표 경로를 지정하세요. preview에서 경로를 확인할 수 있습니다. {path}")
+    return [(by_path[path], copy) for path, copy in selections.items()]
+
+
 def kakao_mail_renderer(db_path, documents):
     if documents is not None and not documents.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
@@ -727,9 +754,16 @@ def main():
     preview.add_argument("--limit", type=int, default=3, help="관련 문서 후보 개수")
     preview.add_argument("--kakao", action="store_true", help="카카오톡 200자 알림을 발송 없이 미리보기")
     preview.add_argument("--ai", action="store_true", help="OpenAI API로 요약하고 기존 발췌와 비교")
+    work = commands.add_parser("save-work", help="메일 원문과 선택한 문서를 업무 폴더에 저장")
+    work.add_argument("id", type=int, help="메일 번호")
+    work.add_argument("work_id", help="업무 ID")
+    work.add_argument("--work-root", type=Path, help="업무 폴더 루트")
+    work.add_argument("--docs", type=Path, help="검색할 사내 문서 폴더")
+    work.add_argument("--reference", type=Path, action="append", default=[], help="출처만 저장할 관련 문서 경로")
+    work.add_argument("--copy", type=Path, action="append", default=[], help="사본도 저장할 관련 문서 경로")
     args = parser.parse_args()
     if args.db is None:
-        args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview", "refresh-work") else DEFAULT_DB
+        args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview", "save-work", "refresh-work") else DEFAULT_DB
     if args.command == "list" and args.limit < 1:
         listing.error("--limit은 양수여야 합니다.")
     if args.command == "run" and args.poll_seconds < 1:
@@ -757,6 +791,13 @@ def main():
                           kakao=args.kakao, ai_settings=settings if args.ai else None)
         elif args.command == "show-mail":
             print_json(read_mail(args.db, args.id))
+        elif args.command == "save-work":
+            settings = load_settings(args.config)
+            configured_root = settings.get("MAIL_WORK_ROOT", "").strip()
+            root = args.work_root or (Path(configured_root) if configured_root else DEFAULT_WORK_ROOT)
+            mail = read_mail(args.db, args.id, include_original=True, include_receipt=True)
+            selections = select_work_documents(args, settings)
+            print_json(save_work_folder(root, args.work_id, mail, selections))
         elif args.command == "check":
             settings = load_settings(args.config)
             connection, _ = pop3_settings(settings)
