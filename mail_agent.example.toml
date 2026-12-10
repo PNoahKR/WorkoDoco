@@ -1,3 +1,6 @@
+# 처음 설정할 때 mail_agent.local.toml로 복사하고 [pop3]에 본인 계정 정보를 입력하세요.
+# POP3 비밀번호는 check, sync, run을 실행할 때 입력하세요. 무인 실행은 .env.example을 참고하세요.
+
 [pop3]
 host = "pop.example.com"
 port = 995
@@ -5,14 +8,14 @@ username = "test@example.com"
 # ca_file = "/path/to/company-ca.pem"
 # received_by = "mx.example.com"
 
-# 메신저 알림을 실행할 때 설정한다.
+# 메신저 알림을 사용할 때만 필요한 줄의 주석을 해제하세요.
 # [messenger]
 # provider = "webhook"
 # webhook_url = "https://messenger.example.com/webhook/..."
 # flow_webhook_token = "FLOW 커스텀 웹훅을 사용할 때만 입력"
 # ca_file = "/path/to/company-ca.pem"
 
-# 카카오톡 나와의 채팅을 사용하려면 위 [messenger]의 provider를 "kakao"로 설정한다.
+# 카카오톡 나와의 채팅을 쓰려면 [messenger]의 provider를 "kakao"로 설정하고 kakao-connect를 실행하세요.
 # [kakao]
 # rest_api_key = "<REST API 키>"
 # client_secret = "<활성화된 클라이언트 시크릿>"

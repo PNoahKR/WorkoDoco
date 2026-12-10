@@ -67,7 +67,7 @@ CONFIG_FIELDS = {
 }
 
 
-def load_ai_env(path):
+def load_dotenv(path, keys):
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
@@ -79,7 +79,7 @@ def load_ai_env(path):
     for line in lines:
         key, separator, value = line.partition("=")
         key = key.strip()
-        if separator and key in AI_ENV_KEYS:
+        if separator and key in keys:
             value = value.strip()
             if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
                 value = value[1:-1]
@@ -87,7 +87,7 @@ def load_ai_env(path):
     return values
 
 
-def load_settings(config_path=None, environ=None, *, include_ai=False):
+def load_settings(config_path=None, environ=None, *, include_ai=False, include_pop3=False):
     path = config_path or LOCAL_CONFIG
     values = {}
     if config_path is not None or path.exists():
@@ -105,10 +105,13 @@ def load_settings(config_path=None, environ=None, *, include_ai=False):
                 if field is None or type(value) is not field[1]:
                     raise ValueError(
                         f"[{name}] 설정 항목 또는 값 형식이 올바르지 않습니다. "
-                        "예시 파일을 확인하고 비밀번호는 실행 시 입력하세요."
+                        "예시 파일을 확인하세요. POP3 비밀번호는 .env에 설정하거나 실행 중에 입력하세요."
                     )
                 values[field[0]] = value
-    dotenv = load_ai_env(LOCAL_ENV) if include_ai else {}
+    dotenv_keys = AI_ENV_KEYS.copy() if include_ai else set()
+    if include_pop3:
+        dotenv_keys.add("POP3_PASSWORD")
+    dotenv = load_dotenv(LOCAL_ENV, dotenv_keys) if dotenv_keys else {}
     return ChainMap(os.environ if environ is None else environ, dotenv, values)
 
 
@@ -434,7 +437,7 @@ def pop3_settings(settings):
     password = settings.get("POP3_PASSWORD")
     if password is None:
         if not sys.stdin.isatty():
-            raise ValueError("비대화형 실행에서는 POP3_PASSWORD를 설정하세요.")
+            raise ValueError("비대화형 실행에서는 .env 파일이나 환경 변수에 POP3_PASSWORD를 설정하세요.")
         password = getpass.getpass("POP3 비밀번호: ")
     if not password:
         raise ValueError("POP3 비밀번호를 입력하세요.")
@@ -836,13 +839,13 @@ def main():
             selections = select_work_documents(args, settings)
             print_json(save_work_folder(root, args.work_id, mail, selections))
         elif args.command == "check":
-            settings = load_settings(args.config)
+            settings = load_settings(args.config, include_pop3=True)
             connection, _ = pop3_settings(settings)
             with connect_pop3(*connection, ca_file=settings.get("POP3_CA_FILE")) as client:
                 entries = mailbox_uidls(client)
             print_json({"connected": True, "visible_messages": len(entries)})
         elif args.command == "sync":
-            settings = load_settings(args.config)
+            settings = load_settings(args.config, include_pop3=True)
             connection, account_id = pop3_settings(settings)
             with closing(open_db(args.db)) as db:
                 counts = collect_once(db, connection, account_id, settings)
@@ -851,7 +854,7 @@ def main():
             kakao_account(load_settings(args.config)).connect()
             print_json({"kakao_connected": True})
         elif args.command == "run":
-            settings = load_settings(args.config)
+            settings = load_settings(args.config, include_pop3=True)
             connection, account_id = pop3_settings(settings)
             send, text_limit = configured_sender(settings)
             render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None

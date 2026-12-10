@@ -244,6 +244,30 @@ class MailAgentTest(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()), {"connected": True, "visible_messages": 2})
         self.assertFalse(unused_db.exists())
 
+    def test_check_uses_dotenv_pop3_password_with_process_override(self):
+        dotenv = self.db_path.with_suffix(".env")
+        self.addCleanup(dotenv.unlink, missing_ok=True)
+        dotenv.write_text('POP3_PASSWORD="fake#secret=one"\nPOP3_USER=ignored\n', encoding="utf-8")
+        config = self.db_path.with_suffix(".toml")
+        self.addCleanup(config.unlink, missing_ok=True)
+        config.write_text('[pop3]\nhost = "pop.example.invalid"\nusername = "test-user"\n', encoding="utf-8")
+        command = ["mail_agent.py", "--config", str(config), "check"]
+        for environ, expected in (({}, "fake#secret=one"), ({"POP3_PASSWORD": "process-only"}, "process-only")):
+            with (
+                self.subTest(process_override=bool(environ)),
+                patch.dict(os.environ, environ, clear=True),
+                patch("sys.argv", command),
+                patch("mail_agent.LOCAL_ENV", dotenv),
+                patch("mail_agent.ssl.create_default_context"),
+                patch("mail_agent.poplib.POP3_SSL") as connect,
+                redirect_stdout(StringIO()),
+            ):
+                client = connect.return_value
+                client.uidl.return_value = (b"+OK", [], 0)
+                self.assertEqual(main(), 0)
+                client.user.assert_called_once_with("test-user")
+                client.pass_.assert_called_once_with(expected)
+
 
 if __name__ == "__main__":
     unittest.main()

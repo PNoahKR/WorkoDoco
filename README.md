@@ -21,7 +21,7 @@ MAIL_AGENT_PYTHON="$(command -v python3.13)" ./mail-agent demo
 
 Windows Git Bash에서도 `./mail-agent`를 사용할 수 있습니다. 프로젝트에 `.mail-agent/python/python.exe`가 있으면 런처가 그 실행 파일을 찾습니다.
 
-Windows PowerShell에서는 아래처럼 실행하세요. 이후 예제에서도 `./mail-agent`를 `.\mail-agent.cmd`로 바꾸면 됩니다. 설정 파일 복사에는 `Copy-Item`을 사용하세요.
+Windows PowerShell에서는 아래처럼 실행하세요. 이후 예제에서도 `./mail-agent`를 `.\mail-agent.cmd`로 바꾸면 됩니다.
 
 ```powershell
 .\mail-agent.cmd demo
@@ -33,11 +33,21 @@ Windows PowerShell에서는 아래처럼 실행하세요. 이후 예제에서도
 
 그룹웨어 관리자에게 POP3S 주소, 포트, USER/PASS 인증과 UIDL 지원 여부를 확인하세요. 첫 `sync`는 POP3로 조회 가능한 기존 메일을 모두 처리하므로 테스트 계정으로 시작하세요.
 
+처음 설정할 때는 프로젝트 루트에서 [TOML 예제](mail_agent.example.toml)를 `mail_agent.local.toml`로 한 번 복사하세요.
+
+Windows PowerShell에서 실행합니다.
+
+```powershell
+Copy-Item mail_agent.example.toml mail_agent.local.toml
+```
+
+macOS, Linux, Git Bash에서 실행합니다.
+
 ```sh
 cp mail_agent.example.toml mail_agent.local.toml
 ```
 
-`mail_agent.local.toml`의 `[pop3]`에 서버 주소와 계정을 입력하세요. 기본 포트는 995입니다. 사내 인증서가 필요한 경우 `ca_file`에 PEM 파일의 절대 경로를 입력하세요.
+`mail_agent.local.toml`의 `[pop3]`에 서버 주소와 본인의 계정을 입력하세요. 기본 포트는 995입니다. 사내 인증서가 필요한 경우 `ca_file`에 PEM 파일의 절대 경로를 입력하세요. 비밀번호를 따로 설정하지 않았다면 `check`, `sync`, `run`이 터미널에서 `POP3 비밀번호:` 프롬프트를 표시합니다. `.env`는 [무인 실행](#무인-실행에서-pop3-비밀번호-공급하기)이나 [AI 미리보기](#ai-요약과-기존-알림-비교하기)가 필요할 때 설정하세요.
 
 ```sh
 ./mail-agent check
@@ -45,9 +55,11 @@ cp mail_agent.example.toml mail_agent.local.toml
 ./mail-agent --db .mail-agent/groupware-test.sqlite3 list --limit 5
 ```
 
-`check`는 TLS 연결과 로그인, UIDL 조회를 확인합니다. `sync`는 메일을 가져오고, 계정과 UIDL로 중복을 걸러냅니다. 비밀번호는 실행 중 입력하세요. 비대화형 실행은 `POP3_PASSWORD` 환경 변수를 사용합니다. 설정 파일은 `--config`로 지정할 수 있고, 환경 변수는 TOML 설정에 우선합니다. 전역 옵션인 `--db`와 `--config`는 하위 명령 앞에 입력하세요.
+`check`는 TLS 연결과 로그인, UIDL 조회를 확인합니다. `sync`는 메일을 가져오고, 계정과 UIDL로 중복을 걸러냅니다. 설정 파일은 `--config`로 지정할 수 있고, 환경 변수는 TOML 설정에 우선합니다. 전역 옵션인 `--db`와 `--config`는 하위 명령 앞에 입력하세요.
 
 저장된 메일을 다시 요약하려면 같은 DB에 `refresh-summaries`를 실행하세요. SQLite에는 수집한 메일의 원본 MIME과 첨부파일이 들어갈 수 있으니 사내 보관 정책에 맞는 위치에 저장하세요.
+
+동료에게 전달할 때는 소스 코드, `mail_agent.example.toml`, README를 공유하세요. 실제 `.env`, `mail_agent.local.toml`, `.mail-agent/`에 저장된 메일과 카카오 인증 데이터는 전달물에서 제외하세요. 받는 사람이 [카카오톡 연결](#카카오톡-나와의-채팅)을 직접 진행합니다.
 
 ## 메일과 문서 검색하기
 
@@ -153,6 +165,16 @@ AI 미리보기에는 제목, 내용, 원문에서 확인한 일정과 조건이
 ```
 
 최초 `--new-only` 실행은 이미 저장된 메일과 그때 서버에 있던 메일을 알림에서 제외합니다. 카카오톡 업무 알림 형식을 처음 사용하는 자동 워커는 시작 시 이 기준을 한 번 갱신합니다. 기본 수집 간격은 120초입니다. 업무시간 중에는 개별 발송하고, 업무시간 밖에 받은 메일은 다음 평일 오전 8시부터 묶어 보냅니다. 카카오톡 아침 묶음에는 메일별 제목, 핵심, 메일 번호가 표시됩니다. 항목을 추가했을 때 줄바꿈을 포함해 200자를 넘으면 해당 항목을 통째로 다음 메시지에 보냅니다. 공휴일은 평일 판정에 반영하지 않습니다. `[pop3].received_by`에 신뢰할 수 있는 수신 서버를 설정하면 최상단 `Received` 헤더를 확인하며, 해당 시각을 쓸 수 없으면 최초 감지 시각을 사용합니다. 워커는 Ctrl+C로 종료합니다. Windows에서는 `start-kakao.cmd`로 실행할 수 있습니다. 이 때도 `--docs <폴더>`를 지정할 수 있습니다.
+
+### 무인 실행에서 POP3 비밀번호 공급하기
+
+예약 작업이나 서비스에서 입력 없이 실행하려면 프로젝트 루트의 `.env`에 아래 값을 설정하세요. `.env`가 없다면 [예시 파일](.env.example)을 복사해서 만들 수 있습니다. 작업 디렉터리는 프로젝트 루트로 지정하세요.
+
+```dotenv
+POP3_PASSWORD="실제 POP3 비밀번호"
+```
+
+`check`, `sync`, `run`은 프로세스 환경 변수의 `POP3_PASSWORD`를 먼저 읽고, 없으면 `.env`에서 읽습니다. 두 곳 모두에 값이 없으면 대화형 터미널에서 비밀번호를 묻습니다. `.env`와 `mail_agent.local.toml`은 Git에서 제외됩니다.
 
 ## 개발과 테스트
 
