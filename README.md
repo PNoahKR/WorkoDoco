@@ -182,6 +182,8 @@ POP3_PASSWORD="실제 POP3 비밀번호"
 python3 -m unittest discover -s tests -v
 ```
 
+GitHub의 **CI**는 푸시와 풀 리퀘스트에서 Windows, macOS, Linux의 Python 3.11로 실행합니다. 각 작업은 전체 테스트를 돌리고, 해당 OS의 런처로 가상 메일 수집, 카카오톡 미리보기, `save-work`를 확인합니다. 회사 계정과 API 키 없이 실행합니다. [워크플로](.github/workflows/ci.yml)
+
 | 위치 | 역할 |
 | --- | --- |
 | `mail_agent.py` | CLI, POP3S 수집과 SQLite 저장 |
