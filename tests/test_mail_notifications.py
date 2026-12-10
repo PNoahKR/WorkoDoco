@@ -1,4 +1,4 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from email import policy
 from email.message import EmailMessage
@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 from uuid import uuid4
 
-from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time, run_notifications, sync_mailbox
+from mail_agent import kakao_digest_renderer, kakao_mail_renderer, main, open_db, received_time, run_notifications, sync_mailbox
 from mail_kakao import TEXT_LIMIT, make_kakao_sender
 from mail_notifications import (
     KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
@@ -86,65 +86,130 @@ class NotificationsTest(unittest.TestCase):
         first_payload, second_payload = self.send.call_args_list
         self.assertEqual(first_payload, second_payload)
 
-    def test_kakao_accepted_request_with_lost_response_can_be_sent_twice_after_restart(self):
-        def run_worker_tick(now):
-            account = Mock()
-            account.access_token.return_value = "fake-token"
-            send = make_kakao_sender(account, "https://example.invalid")
-            stop = Mock()
-            stop.is_set.side_effect = [False, True]
-            with (
-                patch("mail_agent.Event", return_value=stop),
-                patch("mail_agent.Thread"),
-                patch("mail_agent.dispatch_due", side_effect=lambda *args, **kwargs: dispatch_due(
-                    *args, **kwargs, clock=lambda: now)),
-                redirect_stdout(StringIO()),
-            ):
-                run_notifications(self.path, (), "account", {}, send, 60, TEXT_LIMIT,
-                                  render_mail=kakao_mail_renderer(self.path, None))
+    def run_kakao_tick(self, now):
+        account = Mock()
+        account.access_token.return_value = "fake-token"
+        send = make_kakao_sender(account, "https://example.invalid")
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        with (
+            patch("mail_agent.Event", return_value=stop),
+            patch("mail_agent.Thread"),
+            patch("mail_agent.dispatch_due", side_effect=lambda *args, **kwargs: dispatch_due(
+                *args, **kwargs, clock=lambda: now)),
+            redirect_stdout(StringIO()),
+        ):
+            run_notifications(self.path, (), "account", {"MESSENGER_PROVIDER": "kakao"}, send, 60,
+                              TEXT_LIMIT, render_mail=kakao_mail_renderer(self.path, None))
 
-        def notification():
-            return dict(self.db.execute("""
-                SELECT id, status, attempts, next_attempt, last_result FROM notifications
-            """).fetchone())
+    def review(self, *args):
+        argv = ["mail-agent", "--db", str(self.path), "notification-review", *args]
+        with patch("sys.argv", argv), redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(), 0)
+        return json.loads(output.getvalue())
 
+    def test_kakao_received_after_lost_response_is_not_resent_on_restart(self):
         open_outbox(self.db, "account")
         first = local(30, 9)
-        self.insert("accepted-without-response", first, subject="가상 응답 단절 시험",
-                    body="검수 자료를 확인해 주세요.")
+        mail_id = self.insert("accepted-without-response", first, subject="가상 응답 단절 시험",
+                              body="검수 자료를 확인해 주세요.")
         accepted = []
-        response = Mock(status=200)
-        response.read.return_value = b'{"result_code": 0}'
         with patch("mail_kakao.http.client.HTTPSConnection") as connect:
             api = connect.return_value
             api.request.side_effect = lambda *request: accepted.append(request)
-            api.getresponse.side_effect = [RemoteDisconnected("response lost after acceptance"), response]
-
-            run_worker_tick(first)
-            first_attempt = notification()
-            self.assertEqual(len(accepted), 1)
-            self.assertEqual(first_attempt["status"], "pending")
-            self.assertEqual(first_attempt["attempts"], 1)
-            self.assertEqual(first_attempt["last_result"], "transport_error")
-            self.assertEqual(first_attempt["next_attempt"], int(first.timestamp()) + 15)
-
-            run_worker_tick(first + timedelta(seconds=14))
-            self.assertEqual(notification(), first_attempt)
-            self.assertEqual(len(accepted), 1)
-
-            run_worker_tick(first + timedelta(seconds=15))
-            self.assertEqual(notification(), {
-                **first_attempt, "status": "sent", "attempts": 2, "next_attempt": 0, "last_result": "200",
-            })
-            self.assertEqual(len(accepted), 2)
-            self.assertEqual(accepted[0], accepted[1])
-            method, path, body, headers = accepted[1]
-            self.assertEqual((method, path), ("POST", "/v2/api/talk/memo/default/send"))
-            self.assertNotIn("idempotency-key", {name.lower() for name in headers})
+            api.getresponse.side_effect = RemoteDisconnected("response lost after acceptance")
+            self.run_kakao_tick(first)
+            held, = self.review("list")["notifications"]
+            self.assertEqual(held["attempts"], 1)
+            self.assertEqual(held["last_result"], "transport_error")
+            self.assertEqual(held["mail_ids"], [mail_id])
+            _, _, body, _ = api.request.call_args.args
             self.assertIn("가상 응답 단절 시험", json.loads(parse_qs(body)["template_object"][0])["text"])
 
-            run_worker_tick(first + timedelta(seconds=16))
-            self.assertEqual(len(accepted), 2)
+            restarted = first + timedelta(minutes=5)
+            self.run_kakao_tick(restarted)
+            self.assertEqual(self.review("list")["notifications"], [held])
+            self.assertEqual(api.request.call_count, 1)
+
+            result = self.review("resolve", held["id"], "--received")
+            self.assertEqual((result["status"], result["attempts"], result["last_result"]),
+                             ("sent", 1, "operator_confirmed_received"))
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.review("resolve", held["id"], "--not-received")
+            self.run_kakao_tick(restarted)
+            self.assertEqual(api.request.call_count, 1)
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(self.review("list")["notifications"], [])
+
+    def test_kakao_not_received_can_be_retried_after_operator_confirmation(self):
+        open_outbox(self.db, "account")
+        first = local(30, 9)
+        self.insert("not-delivered", first, subject="가상 미수신 시험", body="검수 자료를 확인해 주세요.")
+        with patch("mail_kakao.http.client.HTTPSConnection") as connect:
+            api = connect.return_value
+            api.request.side_effect = RemoteDisconnected("connection lost before acceptance")
+            self.run_kakao_tick(first)
+            held, = self.review("list")["notifications"]
+            self.assertEqual(api.request.call_count, 1)
+
+            result = self.review("resolve", held["id"], "--not-received")
+            self.assertEqual((result["status"], result["attempts"], result["last_result"]),
+                             ("pending", 1, "operator_confirmed_not_received"))
+            api.request.side_effect = None
+            api.getresponse.return_value = Mock(status=200)
+            api.getresponse.return_value.read.return_value = b'{"result_code": 0}'
+            self.run_kakao_tick(first + timedelta(minutes=5))
+            self.run_kakao_tick(first + timedelta(minutes=6))
+            self.assertEqual(api.request.call_count, 2)
+            self.assertEqual(api.request.call_args_list[0], api.request.call_args_list[1])
+            result = self.db.execute("SELECT id, status, attempts, last_result FROM notifications").fetchone()
+            self.assertEqual(tuple(result), (held["id"], "sent", 2, "200"))
+
+    def test_kakao_restart_holds_interrupted_and_legacy_transport_attempts(self):
+        open_outbox(self.db, "account")
+        first = local(30, 9)
+        self.insert("legacy-error", first)
+        self.send.side_effect = RemoteDisconnected("legacy automatic retry")
+        self.assertEqual(self.dispatch(first)["retry"], 1)
+        self.insert("interrupted", first)
+        with patch("mail_kakao.http.client.HTTPSConnection") as connect:
+            api = connect.return_value
+            api.getresponse.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_kakao_tick(first)
+            self.assertEqual(api.request.call_count, 1)
+            self.run_kakao_tick(first + timedelta(minutes=5))
+            self.assertEqual(api.request.call_count, 1)
+            self.assertCountEqual(
+                [(job["last_result"], job["attempts"]) for job in self.review("list")["notifications"]],
+                [("transport_error", 1), ("worker_interrupted", 1)],
+            )
+
+    def test_kakao_retries_throttling_but_holds_unknown_server_result(self):
+        open_outbox(self.db, "account")
+        first = local(30, 9)
+        throttled_id = self.insert("throttled", first)
+        server_error_id = self.insert("server-error", first)
+        with patch("mail_kakao.http.client.HTTPSConnection") as connect:
+            api = connect.return_value
+            api.getresponse.side_effect = [
+                Mock(status=429, read=Mock(return_value=b"{}")),
+                Mock(status=503, read=Mock(return_value=b"{}")),
+                Mock(status=200, read=Mock(return_value=b'{"result_code": 0}')),
+            ]
+            self.run_kakao_tick(first)
+            held, = self.review("list")["notifications"]
+            self.assertEqual((held["last_result"], held["mail_ids"]), ("503", [server_error_id]))
+
+            self.run_kakao_tick(first + timedelta(seconds=15))
+            self.assertEqual(api.request.call_count, 3)
+            self.assertEqual(api.request.call_args_list[0], api.request.call_args_list[2])
+            self.assertEqual(self.review("list")["notifications"], [held])
+            resolved = self.db.execute("""
+                SELECT n.status FROM notifications n JOIN notification_messages nm ON nm.notification_id = n.id
+                WHERE nm.message_row_id = ?
+            """, (throttled_id,)).fetchone()
+            self.assertEqual(resolved["status"], "sent")
 
     def test_sqlite_restore_preserves_sent_and_pending_mail_for_restarted_dispatch(self):
         def collect(db, now, uidls):

@@ -86,6 +86,7 @@ def set_server_baseline(db, account_id, start_after, uidls, *, revision=0):
         db.execute("""
             UPDATE notifications SET status = 'skipped', last_result = 'activation_cutoff'
             WHERE account_id = ? AND status = 'pending'
+              AND last_result IS NOT 'operator_confirmed_not_received'
         """, (account_id,))
     return True
 
@@ -268,7 +269,66 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
             enqueue("individual", [row], text)
 
 
-def claim_notification(db, account_id, now):
+def recover_uncertain_notifications(db, account_id):
+    with db:
+        return db.execute("""
+            UPDATE notifications
+            SET last_result = CASE
+                    WHEN status = 'sending' THEN 'worker_interrupted'
+                    WHEN last_result IS NULL THEN 'transport_error'
+                    ELSE last_result
+                END,
+                status = 'awaiting_confirmation', next_attempt = 0
+            WHERE account_id = ? AND (
+                status = 'sending' OR (
+                    status = 'pending' AND attempts > 0 AND (
+                        last_result IS NULL OR last_result IN ('transport_error', '408')
+                        OR last_result GLOB '5[0-9][0-9]'
+                    )
+                )
+            )
+        """, (account_id,)).rowcount
+
+
+def list_uncertain_notifications(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notifications'").fetchone():
+        return []
+
+    notifications = {}
+    for row in db.execute("""
+        SELECT n.id, n.account_id, n.status, n.attempts, n.last_result, n.kind, n.text, nm.message_row_id
+        FROM notifications AS n
+        LEFT JOIN notification_messages AS nm ON nm.notification_id = n.id
+        WHERE n.status = 'awaiting_confirmation'
+        ORDER BY n.rowid, nm.message_row_id
+    """):
+        notification = notifications.get(row["id"])
+        if notification is None:
+            notification = dict(row)
+            del notification["message_row_id"]
+            notification["mail_ids"] = []
+            notifications[row["id"]] = notification
+        if row["message_row_id"] is not None:
+            notification["mail_ids"].append(row["message_row_id"])
+    return list(notifications.values())
+
+
+def resolve_uncertain_notification(db, notification_id, *, received):
+    status = "sent" if received else "pending"
+    result = "operator_confirmed_received" if received else "operator_confirmed_not_received"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notifications'").fetchone():
+        with db:
+            row = db.execute("""
+                UPDATE notifications SET status = ?, next_attempt = 0, last_result = ?
+                WHERE id = ? AND status = 'awaiting_confirmation'
+                RETURNING id, account_id, status, attempts, next_attempt, last_result
+            """, (status, result, notification_id)).fetchone()
+        if row is not None:
+            return dict(row)
+    raise ValueError("해당 ID의 수신 확인 대기 알림이 없습니다.")
+
+
+def claim_notification(db, account_id, now, *, hold_uncertain=False):
     stamp = int(now.timestamp())
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -279,9 +339,10 @@ def claim_notification(db, account_id, now):
         """, (account_id, stamp)).fetchone()
         if row is not None:
             db.execute("""
-                UPDATE notifications SET attempts = attempts + 1, next_attempt = ?
+                UPDATE notifications SET attempts = attempts + 1, status = ?, next_attempt = ?
                 WHERE id = ?
-            """, (stamp + CLAIM_SECONDS, row["id"]))
+            """, ("sending" if hold_uncertain else "pending",
+                  0 if hold_uncertain else stamp + CLAIM_SECONDS, row["id"]))
     return row
 
 
@@ -332,23 +393,26 @@ def make_webhook(url, *, ca_file=None, flow_token=None):
 
 
 def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc), *, text_limit=None,
-                 render_mail=None, render_digest=None):
+                 render_mail=None, render_digest=None, hold_uncertain=False):
     queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail, render_digest=render_digest)
     counts = {"sent": 0, "retry": 0, "failed": 0}
+    if hold_uncertain:
+        counts["awaiting_confirmation"] = 0
+    claimed_status = "sending" if hold_uncertain else "pending"
     for _ in range(20):
         now = clock()
         if not during_work_hours(now):
             break
-        row = claim_notification(db, account_id, now)
+        row = claim_notification(db, account_id, now, hold_uncertain=hold_uncertain)
         if row is None:
             break
         attempt = row["attempts"] + 1
         if not during_work_hours(clock()):
             with db:
                 db.execute("""
-                    UPDATE notifications SET attempts = ?, next_attempt = 0
-                    WHERE id = ? AND attempts = ? AND status = 'pending'
-                """, (attempt - 1, row["id"], attempt))
+                    UPDATE notifications SET attempts = ?, status = 'pending', next_attempt = 0
+                    WHERE id = ? AND attempts = ? AND status = ?
+                """, (attempt - 1, row["id"], attempt, claimed_status))
             break
         try:
             status, retry_after = send(row["id"], row["text"])
@@ -357,7 +421,10 @@ def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc),
 
         if 200 <= status < 300:
             state, counter = "sent", "sent"
-        elif status in (0, 408, 429) or 500 <= status < 600:
+        elif status in (0, 408) or 500 <= status < 600:
+            state, counter = (("awaiting_confirmation", "awaiting_confirmation") if hold_uncertain
+                              else ("pending", "retry"))
+        elif status == 429:
             state, counter = "pending", "retry"
         else:
             state, counter = "failed", "failed"
@@ -365,8 +432,8 @@ def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc),
         with db:
             db.execute("""
                 UPDATE notifications SET status = ?, next_attempt = ?, last_result = ?
-                WHERE id = ? AND attempts = ? AND status = 'pending'
+                WHERE id = ? AND attempts = ? AND status = ?
             """, (state, int(clock().timestamp()) + delay if state == "pending" else 0,
-                  str(status) if status else "transport_error", row["id"], attempt))
+                  str(status) if status else "transport_error", row["id"], attempt, claimed_status))
         counts[counter] += 1
     return counts

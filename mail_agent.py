@@ -28,7 +28,8 @@ from mail_ai import (
 from mail_export import save_work_folder
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
 from mail_notifications import (
-    dispatch_due, make_webhook, open_outbox, refresh_unsent_summaries, send_test_summary,
+    dispatch_due, list_uncertain_notifications, make_webhook, open_outbox, recover_uncertain_notifications,
+    refresh_unsent_summaries, resolve_uncertain_notification, send_test_summary,
     set_server_baseline,
 )
 from mail_search import REQUEST_HEADER, display_text, read_mail, request_search_terms, search_local
@@ -483,6 +484,7 @@ def configured_sender(settings):
 def run_notifications(path, connection, account_id, settings, send, poll_seconds, text_limit=None, *,
                       new_only=False, render_mail=None, render_digest=None):
     stop = Event()
+    hold_uncertain = settings.get("MESSENGER_PROVIDER", "webhook").strip().lower() == "kakao"
 
     def collect():
         while not stop.is_set():
@@ -497,6 +499,10 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
 
     with closing(open_db(path)) as db:
         open_outbox(db, account_id)
+        if hold_uncertain:
+            recovered = recover_uncertain_notifications(db, account_id)
+            if recovered:
+                print(f"이전 카카오톡 발송 {recovered}건을 수신 확인 대기로 보류했습니다.", flush=True)
         if new_only:
             revision = 1 if render_mail else 0
             ready = db.execute("""
@@ -517,10 +523,13 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
         try:
             while not stop.is_set():
                 counts = dispatch_due(db, account_id, send, text_limit=text_limit, render_mail=render_mail,
-                                      render_digest=render_digest)
-                if any(counts.values()):
+                                      render_digest=render_digest, hold_uncertain=hold_uncertain)
+                if counts["sent"] or counts["retry"] or counts["failed"]:
                     print(f"메신저 발송 {counts['sent']}건, 재시도 대기 {counts['retry']}건, "
                           f"영구 실패 {counts['failed']}건", flush=True)
+                if counts.get("awaiting_confirmation"):
+                    print(f"카카오톡 발송 {counts['awaiting_confirmation']}건을 수신 확인 대기로 보류했습니다.",
+                          flush=True)
                 stop.wait(2)
         finally:
             stop.set()
@@ -812,6 +821,14 @@ def main():
     tester.add_argument("--subject", required=True)
     tester.add_argument("--after-id", type=int, help="지정한 번호보다 나중에 저장된 메일만 테스트")
     tester.add_argument("--docs", type=Path, help="카카오톡 알림의 출처를 검색할 문서 폴더")
+    review = commands.add_parser("notification-review", help="카카오톡 발송 확인 대기 조회와 처리")
+    review_commands = review.add_subparsers(dest="review_action", required=True)
+    review_commands.add_parser("list", help="수신 확인 대기 알림 조회")
+    resolve = review_commands.add_parser("resolve", help="알림의 실제 수신 여부 기록")
+    resolve.add_argument("notification_id", help="확인 대기 알림 ID")
+    outcome = resolve.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--received", action="store_true", help="수신이 확인되어 발송 완료 처리")
+    outcome.add_argument("--not-received", action="store_true", help="미수신이 확인되어 워커 재시도 허용")
     runner = commands.add_parser("run", help="POP3S 주기 수집과 업무시간 메신저 알림")
     runner.add_argument("--poll-seconds", type=int, default=120)
     runner.add_argument("--new-only", action="store_true", help="최초 실행 시 서버에 있던 메일을 알림에서 제외")
@@ -839,6 +856,8 @@ def main():
     work.add_argument("--reference", type=Path, action="append", default=[], help="출처만 저장할 관련 문서 경로")
     work.add_argument("--copy", type=Path, action="append", default=[], help="사본도 저장할 관련 문서 경로")
     args = parser.parse_args()
+    if args.command == "notification-review" and (args.db is None or not args.db.is_file()):
+        review.error("--db로 워커가 사용하는 기존 SQLite DB를 지정하세요.")
     if args.db is None:
         args.db = GROUPWARE_DB if args.command in ("search", "show-mail", "preview", "save-work", "refresh-work") else DEFAULT_DB
     if args.command == "list" and args.limit < 1:
@@ -899,6 +918,14 @@ def main():
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
                               new_only=args.new_only or render_mail is not None, render_mail=render_mail,
                               render_digest=render_digest)
+        elif args.command == "notification-review":
+            mode = "ro" if args.review_action == "list" else "rw"
+            with closing(sqlite3.connect(f"{args.db.resolve().as_uri()}?mode={mode}", uri=True, timeout=30)) as db:
+                db.row_factory = sqlite3.Row
+                if args.review_action == "list":
+                    print_json({"notifications": list_uncertain_notifications(db)})
+                else:
+                    print_json(resolve_uncertain_notification(db, args.notification_id, received=args.received))
         elif args.command == "test-notification":
             if not args.db.is_file():
                 raise ValueError("테스트 메일을 수집한 기존 SQLite DB 경로를 지정하세요.")
