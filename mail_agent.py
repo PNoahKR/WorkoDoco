@@ -22,7 +22,9 @@ import sys
 from threading import Event, Thread
 import tomllib
 
-from mail_ai import redact_excerpt, request_brief
+from mail_ai import (
+    OLLAMA_DEFAULT_MODEL, OLLAMA_DEFAULT_PORT, redact_excerpt, request_brief, request_ollama_brief,
+)
 from mail_export import save_work_folder
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
 from mail_notifications import (
@@ -64,6 +66,11 @@ CONFIG_FIELDS = {
     "work": {
         "root": ("MAIL_WORK_ROOT", str),
     },
+    "ai": {
+        "provider": ("MAIL_AI_PROVIDER", str),
+        "model": ("OLLAMA_MODEL", str),
+        "port": ("OLLAMA_PORT", int),
+    },
 }
 
 
@@ -87,6 +94,10 @@ def load_dotenv(path, keys):
     return values
 
 
+def ai_provider(settings):
+    return settings.get("MAIL_AI_PROVIDER", "").strip().lower() or "openai"
+
+
 def load_settings(config_path=None, environ=None, *, include_ai=False, include_pop3=False):
     path = config_path or LOCAL_CONFIG
     values = {}
@@ -99,20 +110,23 @@ def load_settings(config_path=None, environ=None, *, include_ai=False, include_p
             raise ValueError("지정한 설정 파일을 찾을 수 없습니다.") from error
         for name, entries in sections.items():
             if name not in CONFIG_FIELDS or not isinstance(entries, dict):
-                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag], [work] 표를 사용할 수 있습니다.")
+                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag], [work], [ai] 표를 사용할 수 있습니다.")
             for key, value in entries.items():
                 field = CONFIG_FIELDS[name].get(key)
                 if field is None or type(value) is not field[1]:
+                    if name == "ai":
+                        raise ValueError("[ai] 설정의 provider와 model은 문자열, port는 정수로 지정하세요.")
                     raise ValueError(
                         f"[{name}] 설정 항목 또는 값 형식이 올바르지 않습니다. "
                         "예시 파일을 확인하세요. POP3 비밀번호는 .env에 설정하거나 실행 중에 입력하세요."
                     )
                 values[field[0]] = value
-    dotenv_keys = AI_ENV_KEYS.copy() if include_ai else set()
+    process = os.environ if environ is None else environ
+    dotenv_keys = AI_ENV_KEYS.copy() if include_ai and ai_provider(ChainMap(process, values)) == "openai" else set()
     if include_pop3:
         dotenv_keys.add("POP3_PASSWORD")
     dotenv = load_dotenv(LOCAL_ENV, dotenv_keys) if dotenv_keys else {}
-    return ChainMap(os.environ if environ is None else environ, dotenv, values)
+    return ChainMap(process, dotenv, values)
 
 
 class HtmlText(HTMLParser):
@@ -710,6 +724,27 @@ def kakao_digest_renderer(db_path):
     return render
 
 
+def request_ai_preview(excerpts, settings):
+    provider = ai_provider(settings)
+    if provider == "openai":
+        return request_brief(excerpts, settings.get("OPENAI_API_KEY", "").strip(),
+                             settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
+    if provider != "ollama":
+        raise ValueError("[ai] provider 또는 MAIL_AI_PROVIDER는 openai나 ollama로 지정하세요.")
+
+    model = settings.get("OLLAMA_MODEL", "").strip() or OLLAMA_DEFAULT_MODEL
+    if model.lower().endswith((":cloud", "-cloud")):
+        raise ValueError("[ai] model 또는 OLLAMA_MODEL에 로컬 Ollama 모델을 지정하세요.")
+    port_error = "[ai] port 또는 OLLAMA_PORT는 1~65535 범위의 정수로 지정하세요."
+    try:
+        port = int(settings.get("OLLAMA_PORT", OLLAMA_DEFAULT_PORT))
+    except (TypeError, ValueError) as error:
+        raise ValueError(port_error) from error
+    if not 1 <= port <= 65535:
+        raise ValueError(port_error)
+    return request_ollama_brief(excerpts, model, port)
+
+
 def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_settings=None):
     mail, details, hits, skipped = work_notification_material(
         db_path, mail_id, documents, limit, include_original=kakao
@@ -718,9 +753,11 @@ def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_setting
     if kakao:
         text, displayed = kakao_preview_text(mail, details, hits)
         if ai_settings is not None:
-            excerpts = kakao_mail_excerpts(mail)
-            brief = request_brief(excerpts, ai_settings.get("OPENAI_API_KEY", "").strip(),
-                                  ai_settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
+            try:
+                brief = request_ai_preview(kakao_mail_excerpts(mail), ai_settings)
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                brief = None
             ai_text = kakao_preview_text(mail, details, hits, brief=brief)[0] if brief else None
             if ai_text:
                 print(f"메일 #{mail_id} · 카카오톡 AI 미리보기 ({len(ai_text)}/{TEXT_LIMIT}자)")

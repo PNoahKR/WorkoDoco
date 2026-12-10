@@ -47,7 +47,7 @@ macOS, Linux, Git Bash에서 실행합니다.
 cp mail_agent.example.toml mail_agent.local.toml
 ```
 
-`mail_agent.local.toml`의 `[pop3]`에 서버 주소와 본인의 계정을 입력하세요. 기본 포트는 995입니다. 사내 인증서가 필요한 경우 `ca_file`에 PEM 파일의 절대 경로를 입력하세요. 비밀번호를 따로 설정하지 않았다면 `check`, `sync`, `run`이 터미널에서 `POP3 비밀번호:` 프롬프트를 표시합니다. `.env`는 [무인 실행](#무인-실행에서-pop3-비밀번호-공급하기)이나 [AI 미리보기](#ai-요약과-기존-알림-비교하기)가 필요할 때 설정하세요.
+`mail_agent.local.toml`의 `[pop3]`에 서버 주소와 본인의 계정을 입력하세요. 기본 포트는 995입니다. 사내 인증서가 필요한 경우 `ca_file`에 PEM 파일의 절대 경로를 입력하세요. 비밀번호를 따로 설정하지 않았다면 `check`, `sync`, `run`이 터미널에서 `POP3 비밀번호:` 프롬프트를 표시합니다. `.env`는 [무인 실행](#무인-실행에서-pop3-비밀번호-공급하기)이나 [OpenAI API 미리보기](#openai-api-미리보기)를 사용할 때 설정할 수 있습니다.
 
 ```sh
 ./mail-agent check
@@ -102,7 +102,35 @@ cp mail_agent.example.toml mail_agent.local.toml
 
 ### AI 요약과 기존 알림 비교하기
 
-프로젝트 루트에 `.env`가 없으면 [예시 파일](.env.example)을 복사해 만드세요. `.env`의 `OPENAI_API_KEY=` 뒤에 실제 키를 입력하고 아래 명령을 실행하세요. `.env`는 Git에서 제외됩니다.
+AI 요약은 `preview --kakao --ai`에서만 실행합니다. 원문 근거와 기존 발췌 미리보기를 함께 표시하고, 모델 응답을 사용할 수 없으면 기존 미리보기를 표시합니다. 카카오톡 테스트 발송과 자동 발송은 기존 규칙 기반 요약을 사용합니다.
+
+모델에는 메일 본문에서 고른 구절을 전달하며 URL, 이메일 주소와 인식한 접속 코드는 가립니다. 일반 첨부파일, 메일 헤더, 검색 문서는 모델 입력에서 제외합니다.
+
+#### Ollama 로컬 미리보기
+
+[Ollama를 설치](https://docs.ollama.com/windows)하고 실행한 뒤 `ollama pull qwen3.5:2b`로 모델을 받으세요. 회사 메일을 사용하기 전에는 [Ollama의 클라우드 기능을 끄고](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) Ollama를 재시작하세요.
+
+`mail_agent.local.toml`에 다음 항목을 추가하세요. `model`과 `port`는 아래 값이 기본입니다. Ollama 미리보기는 `127.0.0.1`의 지정 포트에 연결하며 API 키 없이 실행합니다. 실행 환경 변수 `MAIL_AI_PROVIDER`, `OLLAMA_MODEL`, `OLLAMA_PORT`로 해당 설정을 덮어쓸 수 있습니다.
+
+```toml
+[ai]
+provider = "ollama"
+model = "qwen3.5:2b"
+port = 11434
+```
+
+Ollama는 본문에서 요약에 쓸 핵심 문장과 일정·지원 조건을 선택합니다. WorkoDoco는 선택된 원문 구절을 미리보기에 표시합니다.
+
+Windows에서 가상 메일을 만들고 요약을 비교할 수 있습니다. 전달 메일의 일정과 지원 조건을 확인하는 절차는 [Ollama 미리보기 검증 기록](docs/ai-preview-validation.md)에 있습니다.
+
+```powershell
+.\mail-agent.cmd --db .mail-agent/preview-demo.sqlite3 demo
+.\mail-agent.cmd --db .mail-agent/preview-demo.sqlite3 preview 1 --kakao --ai
+```
+
+#### OpenAI API 미리보기
+
+`[ai]`의 `provider`를 생략하거나 `"openai"`로 지정하면 기존 OpenAI 설정을 사용합니다. 프로젝트 루트에 `.env`가 없으면 [예시 파일](.env.example)을 복사하고 `OPENAI_API_KEY=` 뒤에 실제 키를 입력하세요. `.env`는 Git에서 제외됩니다.
 
 `--ai`를 사용하면 현재 실행 폴더의 `.env`에서 `OPENAI_API_KEY`와 `OPENAI_MODEL`을 읽습니다. 이미 내보낸 환경 변수 값이 파일 값보다 우선합니다. 기본 모델은 `gpt-4o-mini`입니다. 다른 Structured Outputs 지원 모델을 쓰려면 `OPENAI_MODEL`을 설정하세요.
 
@@ -111,9 +139,7 @@ cp mail_agent.example.toml mail_agent.local.toml
 ./mail-agent --db .mail-agent/preview-demo.sqlite3 preview 1 --kakao --ai
 ```
 
-AI 미리보기에는 제목, 내용, 원문에서 확인한 일정과 조건이 표시됩니다. 제목에 명시된 고객사 표기를 유지합니다. AI 요약의 근거와 기존 발췌 미리보기를 함께 확인할 수 있습니다. 키가 없거나 API 응답을 사용할 수 없으면 기존 미리보기를 표시합니다.
-
-`--ai`를 지정하면 메일 본문에서 고른 구절을 OpenAI API로 전송합니다. 일반 첨부파일과 메일 헤더, 검색 문서는 전송 대상에서 제외하며 URL, 이메일 주소와 인식한 접속 코드는 가립니다. 처음에는 가상 메일로 결과를 확인하세요. 사내 메일을 시험하려면 조직의 외부 전송 기준에 맞는 메일을 사용하세요. 자동 수집과 발송에는 기존 요약을 사용합니다.
+OpenAI 미리보기를 실행하면 가림 처리한 구절을 OpenAI API로 전송합니다. 처음에는 가상 메일로 결과를 확인하세요. 사내 메일을 시험하려면 조직의 외부 전송 기준에 맞는 메일을 사용하세요.
 
 ## 메일과 관련 문서를 업무 폴더에 저장하기
 

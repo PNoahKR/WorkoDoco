@@ -26,3 +26,9 @@ username = "test@example.com"
 
 # [work]
 # root = ".mail-agent/work"
+
+# ollama pull qwen3.5:2b 실행 후 AI 미리보기에서 로컬 모델을 사용하려면 주석을 해제하세요.
+# [ai]
+# provider = "ollama"
+# model = "qwen3.5:2b"
+# port = 11434

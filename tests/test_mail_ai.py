@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -6,8 +6,119 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from mail_agent import load_settings, main
-from mail_ai import request_brief
+from mail_agent import load_settings, main, open_db
+from mail_ai import SCHEMA, request_brief
+
+
+DR_BRIEF = {
+    "evidence": "DR 전환 작업을 진행합니다.",
+    "schedule": "한국 시간 12/10 01:00~05:00",
+    "condition": "서비스 정지 및 시작 중 문제가 생길 때만 지원해 주세요.",
+    "confirmation": "",
+}
+
+
+def seed_dr_preview(db_path):
+    body = "\n".join((
+        "DR 전환 안내를 전달합니다.",
+        "-----Original Message-----",
+        "Subject: DR 전환 지원",
+        DR_BRIEF["evidence"],
+        DR_BRIEF["schedule"],
+        DR_BRIEF["condition"],
+        "참여코드: fake-private",
+    ))
+    with closing(open_db(db_path)) as db, db:
+        mail = db.execute("""
+            INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
+                                  body, summary, first_seen_at)
+            VALUES ('test', 'ollama-dr', '', '김담당 <staff@example.invalid>', ?, '', ?, '', '')
+            RETURNING id
+        """, ("Fw: [가상고객] DR 전환 지원", body)).fetchone()
+    return mail["id"]
+
+
+class OllamaPreviewTest(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(self.enterContext(TemporaryDirectory()))
+        db_path = scratch / "ollama.sqlite3"
+        mail_id = seed_dr_preview(db_path)
+        config = scratch / "preview.toml"
+        config.write_text('[ai]\nprovider = "ollama"\nport = 11435\n', encoding="utf-8")
+        self.args = ["mail-agent", "--db", str(db_path), "--config", str(config),
+                     "preview", str(mail_id), "--kakao"]
+        self.enterContext(patch.dict("os.environ", {"OPENAI_API_KEY": "fake-openai-key"}, clear=True))
+        self.enterContext(patch("mail_agent.LOCAL_ENV", scratch / ".env"))
+        self.openai = self.enterContext(patch("mail_ai.http.client.HTTPSConnection"))
+        self.ollama = self.enterContext(patch("mail_ai.http.client.HTTPConnection"))
+        self.response = self.ollama.return_value.getresponse.return_value
+
+    def preview(self, *options):
+        with (
+            patch("sys.argv", [*self.args, *options]),
+            redirect_stdout(StringIO()) as output,
+            redirect_stderr(StringIO()) as errors,
+        ):
+            self.assertEqual(main(), 0)
+        return output.getvalue(), errors.getvalue()
+
+    def respond(self, brief):
+        self.response.status = 200
+        self.response.read.return_value = json.dumps({
+            "done": True, "done_reason": "stop", "message": {"content": json.dumps(brief)},
+        }).encode()
+
+    def test_ollama_preview_preserves_evidence_schedule_and_condition(self):
+        baseline, _ = self.preview()
+        self.ollama.assert_not_called()
+        self.respond(DR_BRIEF)
+        preview, errors = self.preview("--ai")
+
+        self.assertEqual(errors, "")
+        card, _, evidence = preview.partition("\n\nAI 요약 원문 근거\n")
+        for field in ("evidence", "schedule", "condition"):
+            self.assertIn(DR_BRIEF[field], card)
+        self.assertIn(DR_BRIEF["evidence"], evidence)
+        self.assertTrue(preview.endswith(baseline.partition("\n")[2]))
+        self.ollama.assert_called_once_with("127.0.0.1", 11435, timeout=90)
+        method, path, body, headers = self.ollama.return_value.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/api/chat"))
+        self.assertNotIn("Authorization", headers)
+        payload = json.loads(body)
+        self.assertEqual(payload["model"], "qwen3.5:2b")
+        schema = payload["format"]
+        self.assertEqual(schema["required"], SCHEMA["required"][1:])
+        self.assertNotIn("summary", schema["properties"])
+        quotes = [DR_BRIEF[field] for field in ("evidence", "schedule", "condition")]
+        self.assertEqual(schema["properties"]["evidence"]["enum"], quotes)
+        for field in ("schedule", "condition", "confirmation"):
+            self.assertEqual(schema["properties"][field]["enum"], ["", *quotes])
+        self.assertFalse(payload["stream"])
+        self.assertFalse(payload["think"])
+        self.assertNotIn("fake-private", payload["messages"][-1]["content"])
+        self.openai.assert_not_called()
+
+    def test_ollama_errors_keep_the_rule_based_preview(self):
+        baseline, _ = self.preview()
+        for failure in ("offline", "http", "invalid_json", "ungrounded_schedule", "ungrounded_condition"):
+            with self.subTest(failure=failure):
+                self.respond(DR_BRIEF)
+                self.ollama.return_value.request.side_effect = None
+                if failure == "offline":
+                    self.ollama.return_value.request.side_effect = ConnectionRefusedError()
+                elif failure == "http":
+                    self.response.status = 503
+                elif failure == "invalid_json":
+                    self.response.read.return_value = b"not JSON"
+                elif failure == "ungrounded_schedule":
+                    self.respond({**DR_BRIEF, "schedule": "한국 시간 12/11 01:00~05:00"})
+                else:
+                    self.respond({**DR_BRIEF, "condition": "지원팀이 상시 대기해야 합니다."})
+
+                preview, errors = self.preview("--ai")
+                self.assertEqual(preview, baseline)
+                self.assertIn("기존 미리보기를 표시합니다.", errors)
+        self.openai.assert_not_called()
 
 
 class MailAIPreviewTest(unittest.TestCase):
@@ -21,6 +132,7 @@ class MailAIPreviewTest(unittest.TestCase):
             with (
                 patch("sys.argv", ["mail-agent", "--db", db, "preview", "1", "--kakao", "--ai"]),
                 patch.dict("os.environ", {}, clear=True),
+                patch("mail_agent.LOCAL_CONFIG", Path(scratch) / "mail_agent.local.toml"),
                 patch("mail_agent.LOCAL_ENV", dotenv),
                 patch("mail_ai.http.client.HTTPSConnection") as connect,
                 redirect_stdout(StringIO()) as output,
@@ -47,7 +159,10 @@ class MailAIPreviewTest(unittest.TestCase):
         with TemporaryDirectory() as scratch:
             dotenv = Path(scratch) / ".env"
             dotenv.write_text("OPENAI_API_KEY=file-key\nPOP3_PASSWORD=ignored\n", encoding="utf-8")
-            with patch("mail_agent.LOCAL_ENV", dotenv):
+            with (
+                patch("mail_agent.LOCAL_CONFIG", Path(scratch) / "mail_agent.local.toml"),
+                patch("mail_agent.LOCAL_ENV", dotenv),
+            ):
                 settings = load_settings(environ={"OPENAI_API_KEY": "process-key"}, include_ai=True)
 
         self.assertEqual(settings["OPENAI_API_KEY"], "process-key")
@@ -83,7 +198,8 @@ class MailAIPreviewTest(unittest.TestCase):
                 self.assertEqual(main(), 0)
             with (
                 patch("sys.argv", ["mail-agent", "--db", db, "preview", "1", "--kakao", "--ai"]),
-                patch.dict("os.environ", {"OPENAI_API_KEY": ""}),
+                patch.dict("os.environ", {"OPENAI_API_KEY": ""}, clear=True),
+                patch("mail_agent.LOCAL_CONFIG", Path(scratch) / "mail_agent.local.toml"),
                 redirect_stdout(StringIO()) as output,
                 redirect_stderr(StringIO()) as errors,
             ):
