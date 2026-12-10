@@ -52,7 +52,7 @@ Windows PowerShell 실행 예시입니다. macOS와 Linux에서는 `.\mail-agent
    .\mail-agent.cmd --db .mail-agent/groupware-restored.sqlite3 run --new-only
    ```
 
-6. 테스트 계정에서 이미 발송 완료한 메일이 다시 도착하는지와 새 메일이 정상적으로 발송되는지 확인하세요. `sent`로 남은 메일은 재시작 시 발송 대상에서 제외되며 `pending`은 재시도할 수 있습니다. 백업 이후에 실제로 발송한 메일은 해당 백업에 완료 기록이 없을 수 있습니다. 따라서 오래된 백업으로 전환하거나 발송 직후 장애가 났다면 실제 수신 이력을 대조한 뒤 자동 발송을 재개하세요.
+6. 테스트 계정에서 이미 발송 완료한 메일이 다시 도착하는지와 새 메일이 정상적으로 발송되는지 확인하세요. `sent`로 남은 메일은 재시작 시 발송 대상에서 제외되며 `pending`은 재시도할 수 있습니다. 백업 이후에 실제로 발송한 메일은 해당 백업에 완료 기록이 없을 수 있습니다. 오래된 백업으로 전환하거나 발송 직후 장애가 났다면 아래 대조 절차를 먼저 수행하세요.
 
 ## 가상 메일 복구 검증 결과
 
@@ -70,3 +70,48 @@ WAL을 사용하는 DB의 백업·복원과 발송 상태 보존은 아래 회�
 ```text
 python -m unittest tests.test_mail_notifications.NotificationsTest.test_sqlite_restore_preserves_sent_and_pending_mail_for_restarted_dispatch -v
 ```
+
+## 카카오톡 발송 요청 후 응답이 끊긴 경우
+
+`last_result = 'transport_error'`는 워커가 발송 결과를 받지 못했다는 뜻입니다. 수신처에서 이미 요청을 처리했을 수 있습니다. 카카오톡 발송 경로는 재시도 때 로컬 DB의 같은 알림 ID를 사용하지만, HTTP 요청에 그 ID를 중복 방지 키로 전달하지 않습니다.
+
+### 모의 발송으로 확인한 결과
+
+가상 메일 한 건과 별도 SQLite DB를 사용했습니다. 실제 카카오톡 발송 코드를 실행하되 HTTP 연결은 모의 처리했습니다. 모의 수신처가 첫 요청을 수락 목록에 기록한 뒤 연결 종료 오류를 일으켰고, 두 번째 요청에는 발송 성공을 응답했습니다. 회귀 테스트에서 각 단계마다 워커를 새로 시작했습니다. 별도 프로세스 네 개가 같은 SQLite DB를 순서대로 열고 업무시간 내 가상 시각으로 발송 주기를 한 번씩 실행했을 때도 같은 결과였습니다.
+
+| 시점 | 워커와 SQLite 상태 | 모의 수신 건수 |
+| --- | --- | --- |
+| 첫 요청 직후 | `pending`, 시도 1회, `transport_error`, 다음 시도는 15초 뒤 | 1 |
+| 같은 DB로 재시작, 첫 시도 14초 뒤 | 아직 재시도하지 않음 | 1 |
+| 같은 DB로 재시작, 첫 시도 15초 뒤 | 같은 알림 ID와 본문으로 재시도. 성공 응답 후 `sent`, 시도 2회, `last_result = '200'` | 2 |
+| 성공 기록 뒤 다시 시작 | 추가 요청 없음 | 2 |
+
+이 모의 조건에서는 동일한 카카오톡 요청이 두 번 수락됐습니다. 실제 카카오톡에는 연결하지 않았으므로 실제 수신 건수는 확인 범위에 포함하지 않았습니다.
+
+```text
+python -m unittest tests.test_mail_notifications.NotificationsTest.test_kakao_accepted_request_with_lost_response_can_be_sent_twice_after_restart -v
+```
+
+### 자동 발송을 재개하기 전에 확인할 것
+
+1. 워커와 자동 재시작을 중지하세요. 사용 중인 SQLite 파일을 확인하고 위 절차로 백업하세요.
+2. SQLite를 읽기 전용으로 열고 아래 조회에서 `pending`이면서 이미 시도한 알림을 확인하세요. `transport_error`를 우선 확인하고, 프로세스가 발송 도중 종료됐다면 결과가 비어 있거나 이전 시도 값이 남았을 수 있는 건도 장애 시각과 대조하세요.
+
+   ```sql
+   SELECT n.id, n.account_id, n.kind, n.status, n.attempts,
+          datetime(n.next_attempt, 'unixepoch', '+9 hours') AS next_attempt_kst,
+          n.last_result, nm.message_row_id AS mail_id, n.text
+   FROM notifications AS n
+   LEFT JOIN notification_messages AS nm ON nm.notification_id = n.id
+   WHERE n.status = 'pending' AND n.attempts > 0
+   ORDER BY n.next_attempt, n.id, nm.message_row_id;
+   ```
+
+3. 실제 발송 계정의 카카오톡 **나와의 채팅**에서 장애 시각 전후를 확인하세요. 제목, 본문, 메일 번호를 DB의 발송 문구와 대조하세요. 아침 묶음은 문구 전체와 포함된 메일 번호가 같은지 확인하세요.
+4. 알림 ID별로 확인한 수신 시각과 처리 결과를 기록하세요.
+
+   - **이미 수신한 경우.** 수동으로 다시 보내지 마세요. 해당 건이 `pending`이면 워커 재개 전에 확인된 건의 발송 상태를 정리하세요. 현재 CLI는 개별 알림의 수신 확정 처리를 지원하지 않습니다.
+   - **미수신을 확인한 경우.** 기존 `pending` 건을 유지하고 워커 재개 후 재시도를 확인하세요. 동일 건을 수동 발송하면 자동 재시도와 겹칠 수 있습니다.
+   - **수신 여부가 불명확한 경우.** 해당 건이 자동으로 재시도되지 않도록 워커를 정지한 상태에서 수신 여부를 확인하세요. 미확정 상태에서 재개하면 중복 발송될 수 있습니다.
+
+5. 대조를 마친 뒤 같은 DB로 워커 한 개를 시작하세요. 대기 건에 대한 처리 결과와 실제 수신 건수를 다시 확인하세요.

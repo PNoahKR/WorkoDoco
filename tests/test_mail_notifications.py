@@ -1,14 +1,19 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta
 from email import policy
 from email.message import EmailMessage
+from http.client import RemoteDisconnected
+from io import StringIO
+import json
 from pathlib import Path
 import sqlite3
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 from uuid import uuid4
 
-from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time, sync_mailbox
+from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time, run_notifications, sync_mailbox
+from mail_kakao import TEXT_LIMIT, make_kakao_sender
 from mail_notifications import (
     KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
     send_test_summary, set_server_baseline,
@@ -80,6 +85,66 @@ class NotificationsTest(unittest.TestCase):
         self.assertEqual(self.dispatch(local(30, 8))["sent"], 1)
         first_payload, second_payload = self.send.call_args_list
         self.assertEqual(first_payload, second_payload)
+
+    def test_kakao_accepted_request_with_lost_response_can_be_sent_twice_after_restart(self):
+        def run_worker_tick(now):
+            account = Mock()
+            account.access_token.return_value = "fake-token"
+            send = make_kakao_sender(account, "https://example.invalid")
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            with (
+                patch("mail_agent.Event", return_value=stop),
+                patch("mail_agent.Thread"),
+                patch("mail_agent.dispatch_due", side_effect=lambda *args, **kwargs: dispatch_due(
+                    *args, **kwargs, clock=lambda: now)),
+                redirect_stdout(StringIO()),
+            ):
+                run_notifications(self.path, (), "account", {}, send, 60, TEXT_LIMIT,
+                                  render_mail=kakao_mail_renderer(self.path, None))
+
+        def notification():
+            return dict(self.db.execute("""
+                SELECT id, status, attempts, next_attempt, last_result FROM notifications
+            """).fetchone())
+
+        open_outbox(self.db, "account")
+        first = local(30, 9)
+        self.insert("accepted-without-response", first, subject="가상 응답 단절 시험",
+                    body="검수 자료를 확인해 주세요.")
+        accepted = []
+        response = Mock(status=200)
+        response.read.return_value = b'{"result_code": 0}'
+        with patch("mail_kakao.http.client.HTTPSConnection") as connect:
+            api = connect.return_value
+            api.request.side_effect = lambda *request: accepted.append(request)
+            api.getresponse.side_effect = [RemoteDisconnected("response lost after acceptance"), response]
+
+            run_worker_tick(first)
+            first_attempt = notification()
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(first_attempt["status"], "pending")
+            self.assertEqual(first_attempt["attempts"], 1)
+            self.assertEqual(first_attempt["last_result"], "transport_error")
+            self.assertEqual(first_attempt["next_attempt"], int(first.timestamp()) + 15)
+
+            run_worker_tick(first + timedelta(seconds=14))
+            self.assertEqual(notification(), first_attempt)
+            self.assertEqual(len(accepted), 1)
+
+            run_worker_tick(first + timedelta(seconds=15))
+            self.assertEqual(notification(), {
+                **first_attempt, "status": "sent", "attempts": 2, "next_attempt": 0, "last_result": "200",
+            })
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual(accepted[0], accepted[1])
+            method, path, body, headers = accepted[1]
+            self.assertEqual((method, path), ("POST", "/v2/api/talk/memo/default/send"))
+            self.assertNotIn("idempotency-key", {name.lower() for name in headers})
+            self.assertIn("가상 응답 단절 시험", json.loads(parse_qs(body)["template_object"][0])["text"])
+
+            run_worker_tick(first + timedelta(seconds=16))
+            self.assertEqual(len(accepted), 2)
 
     def test_sqlite_restore_preserves_sent_and_pending_mail_for_restarted_dispatch(self):
         def collect(db, now, uidls):
