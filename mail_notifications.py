@@ -192,26 +192,28 @@ def refresh_unsent_summaries(db):
                         notification["id"]))
 
 
-def work_digest_batches(rows, render_mail, text_limit):
-    budget = text_limit - len(f"아침 메일 요약 · {DIGEST_SIZE}건\n")
+def work_digest_batches(rows, render_entry, text_limit, *, separator="\n\n"):
+    def header(size):
+        return f"아침 메일 요약 · {size}건\n"
+
+    budget = text_limit - len(header(1))
     group, messages = [], []
-    remaining = budget
+    body_length = 0
     for row in rows:
-        text = render_mail(row["id"], budget)
-        size = len(text) + (2 if messages else 0)
-        if messages and (size > remaining or len(group) == DIGEST_SIZE):
-            yield group, f"아침 메일 요약 · {len(group)}건\n" + "\n\n".join(messages)
+        text = render_entry(row["id"], budget)
+        if messages and (len(group) == DIGEST_SIZE or
+                         len(header(len(group) + 1)) + body_length + len(separator) + len(text) > text_limit):
+            yield group, header(len(group)) + separator.join(messages)
             group, messages = [], []
-            remaining = budget
-            size = len(text)
+            body_length = 0
+        body_length += (len(separator) if messages else 0) + len(text)
         group.append(row)
         messages.append(text)
-        remaining -= size
     if messages:
-        yield group, f"아침 메일 요약 · {len(group)}건\n" + "\n\n".join(messages)
+        yield group, header(len(group)) + separator.join(messages)
 
 
-def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None):
+def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, render_digest=None):
     if not during_work_hours(now):
         return
     local_date = now.astimezone(KST).date()
@@ -240,16 +242,18 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None):
 
         def enqueue(kind, group, text):
             notification_id = uuid4().hex
+            body_format = "kakao_work" if render_mail or (kind == "digest" and render_digest) else "summary"
             db.execute("""
                 INSERT INTO notifications (id, account_id, kind, text, text_limit, body_format)
                 VALUES (?, ?, ?, ?, ?, ?)
-            """, (notification_id, account_id, kind, text, text_limit,
-                  "kakao_work" if render_mail else "summary"))
+            """, (notification_id, account_id, kind, text, text_limit, body_format))
             db.executemany("INSERT INTO notification_messages VALUES (?, ?)",
                            [(row["id"], notification_id) for row in group])
 
-        if render_mail:
-            for group, text in work_digest_batches(digest, render_mail, text_limit):
+        if render_digest or render_mail:
+            separator = "\n" if render_digest else "\n\n"
+            for group, text in work_digest_batches(digest, render_digest or render_mail, text_limit,
+                                                   separator=separator):
                 enqueue("digest", group, text)
         else:
             digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
@@ -328,8 +332,8 @@ def make_webhook(url, *, ca_file=None, flow_token=None):
 
 
 def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc), *, text_limit=None,
-                 render_mail=None):
-    queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail)
+                 render_mail=None, render_digest=None):
+    queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail, render_digest=render_digest)
     counts = {"sent": 0, "retry": 0, "failed": 0}
     for _ in range(20):
         now = clock()

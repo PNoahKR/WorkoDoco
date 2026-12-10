@@ -464,7 +464,7 @@ def configured_sender(settings):
 
 
 def run_notifications(path, connection, account_id, settings, send, poll_seconds, text_limit=None, *,
-                      new_only=False, render_mail=None):
+                      new_only=False, render_mail=None, render_digest=None):
     stop = Event()
 
     def collect():
@@ -499,7 +499,8 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
         collector.start()
         try:
             while not stop.is_set():
-                counts = dispatch_due(db, account_id, send, text_limit=text_limit, render_mail=render_mail)
+                counts = dispatch_due(db, account_id, send, text_limit=text_limit, render_mail=render_mail,
+                                      render_digest=render_digest)
                 if any(counts.values()):
                     print(f"메신저 발송 {counts['sent']}건, 재시도 대기 {counts['retry']}건, "
                           f"영구 실패 {counts['failed']}건", flush=True)
@@ -533,21 +534,42 @@ def document_directory(args, settings=None):
     return args.docs or (Path(configured).expanduser() if configured else None)
 
 
-def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
-    def clip(text, budget):
-        return text if len(text) <= budget else text[:budget - 1].rstrip() + "…"
+def clip_kakao_text(text, budget):
+    return text if len(text) <= budget else text[:budget - 1].rstrip() + "…"
 
-    sender, address = parseaddr(mail["sender"])
-    sender = redact_excerpt(sender) or address or "미상"
-    title = redact_excerpt(re.sub(r"^(?:\s*(?:re|fwd?|답장|전달)\s*:\s*)+", "",
-                                  mail["subject"], flags=re.I)) or "(제목 없음)"
-    footer = f"메일 #{mail['id']}"
-    deadlines = [redact_excerpt(entry.value) for entry in details.deadlines]
-    assignees = [redact_excerpt(entry.value) for entry in details.assignees]
+
+def kakao_title(subject):
+    return redact_excerpt(re.sub(r"^(?:\s*(?:re|fwd?|답장|전달)\s*:\s*)+", "", subject,
+                                  flags=re.I)) or "(제목 없음)"
+
+
+def kakao_mail_excerpts(mail):
     raw = mail["raw_message"]
     attached = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
     excerpts, _ = relevant_excerpts(mail["subject"], mail["body"], attached)
+    return excerpts
 
+
+def kakao_rule_content(mail, details):
+    excerpts = kakao_mail_excerpts(mail)
+    if window := support_window_summary(mail["subject"], excerpts):
+        return list(window), True
+
+    requests = [
+        redact_excerpt(re.sub(r"^요청(?:\s*사항)?\s*[:：]\s*", "", request))
+        for request in details.requests if not REQUEST_HEADER.match(request.strip())
+    ]
+    specific = [request for request in requests if request_search_terms((request,))[1]]
+    return (specific or requests or [redact_excerpt(line) for line in excerpts])[:2], False
+
+
+def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
+    sender, address = parseaddr(mail["sender"])
+    sender = redact_excerpt(sender) or address or "미상"
+    title = kakao_title(mail["subject"])
+    footer = f"메일 #{mail['id']}"
+    deadlines = [redact_excerpt(entry.value) for entry in details.deadlines]
+    assignees = [redact_excerpt(entry.value) for entry in details.assignees]
     preserve_content = bool(brief)
     if brief:
         content = [brief.summary]
@@ -555,25 +577,18 @@ def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
                        if value and not any(value in line for line in content))
         extra = [f"확인 · {brief.confirmation}"] if brief.confirmation else []
     else:
-        content = list(support_window_summary(mail['subject'], excerpts))
-        preserve_content = bool(content)
-        if not content:
-            requests = [
-                redact_excerpt(re.sub(r"^요청(?:\s*사항)?\s*[:：]\s*", "", request))
-                for request in details.requests if not REQUEST_HEADER.match(request.strip())
-            ]
-            specific = [request for request in requests if request_search_terms((request,))[1]]
-            content = (specific or requests or [redact_excerpt(line) for line in excerpts])[:2]
+        content, preserve_content = kakao_rule_content(mail, details)
         extra = [f"담당 · {', '.join(filter(None, assignees))}"] if any(assignees) else []
     content = list(dict.fromkeys(filter(None, content))) or ["원문 확인"]
     extra.extend(f"기한 · {due}" for due in dict.fromkeys(filter(None, deadlines))
                  if not any(due in line for line in content) and f"기한 · {due}" not in extra)
 
     sender_limit, title_limit = 24, 52
-    header = [f"보낸 사람 · {clip(sender, sender_limit)}", f"제목 · {clip(title, title_limit)}", "내용"]
+    header = [f"보낸 사람 · {clip_kakao_text(sender, sender_limit)}",
+              f"제목 · {clip_kakao_text(title, title_limit)}", "내용"]
     lines = [f"- {line}" for line in content]
     if len("\n".join([*header, *lines, *extra, footer])) > limit:
-        header = [f"보낸 사람 · {clip(sender, 16)}", f"제목 · {clip(title, 30)}", "내용"]
+        header = [f"보낸 사람 · {clip_kakao_text(sender, 16)}", f"제목 · {clip_kakao_text(title, 30)}", "내용"]
 
     fixed = len("\n".join([*header, footer])) + 1
     available = limit - fixed
@@ -592,7 +607,7 @@ def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
             room = available - reserved - 1
             if room < 10:
                 break
-            kept.append(clip(line, room))
+            kept.append(clip_kakao_text(line, room))
             reserved += len(kept[-1]) + 1
     if reserved > available and brief:
         return None, []
@@ -610,7 +625,7 @@ def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
         room = limit - len(text) - 1 - len(prefix) - len(suffix)
         document = display_text(hit.source.title)
         if room >= min(12, len(document)):
-            text = "\n".join([*header, *kept, prefix + clip(document, room) + suffix, footer])
+            text = "\n".join([*header, *kept, prefix + clip_kakao_text(document, room) + suffix, footer])
             displayed.append(hit)
         break
     return text, displayed
@@ -668,6 +683,30 @@ def kakao_mail_renderer(db_path, documents):
     return render
 
 
+def kakao_digest_renderer(db_path):
+    def render(mail_id, limit):
+        mail, details, _, _ = work_notification_material(db_path, mail_id, None, 3, include_original=True)
+        content, preserve_content = kakao_rule_content(mail, details)
+        core = " ".join(dict.fromkeys(filter(None, content))) or "원문 확인"
+        suffix = f" · #{mail_id}\n"
+        budget = limit - len(suffix)
+        title_limit = min(52, budget // 2)
+        if preserve_content:
+            title_limit = min(title_limit, max(1, budget - len(core)))
+        title = clip_kakao_text(kakao_title(mail["subject"]), title_limit)
+        core_limit = budget - len(title)
+        deadline = next((due for entry in details.deadlines
+                         if (due := redact_excerpt(entry.value)) and due not in core), "")
+        if deadline:
+            tail = f" · {deadline}"
+            available = core_limit - len(tail)
+            if available >= (len(core) if preserve_content else 1):
+                core = clip_kakao_text(core, available) + tail
+        return title + suffix + clip_kakao_text(core, core_limit)
+
+    return render
+
+
 def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_settings=None):
     mail, details, hits, skipped = work_notification_material(
         db_path, mail_id, documents, limit, include_original=kakao
@@ -676,9 +715,7 @@ def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_setting
     if kakao:
         text, displayed = kakao_preview_text(mail, details, hits)
         if ai_settings is not None:
-            raw = mail["raw_message"]
-            attached = forwarded_bodies(BytesParser(policy=policy.default).parsebytes(raw)) if raw else ()
-            excerpts, _ = relevant_excerpts(mail["subject"], mail["body"], attached)
+            excerpts = kakao_mail_excerpts(mail)
             brief = request_brief(excerpts, ai_settings.get("OPENAI_API_KEY", "").strip(),
                                   ai_settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
             ai_text = kakao_preview_text(mail, details, hits, brief=brief)[0] if brief else None
@@ -818,8 +855,10 @@ def main():
             connection, account_id = pop3_settings(settings)
             send, text_limit = configured_sender(settings)
             render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None
+            render_digest = kakao_digest_renderer(args.db) if text_limit else None
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
-                              new_only=args.new_only or render_mail is not None, render_mail=render_mail)
+                              new_only=args.new_only or render_mail is not None, render_mail=render_mail,
+                              render_digest=render_digest)
         elif args.command == "test-notification":
             if not args.db.is_file():
                 raise ValueError("테스트 메일을 수집한 기존 SQLite DB 경로를 지정하세요.")

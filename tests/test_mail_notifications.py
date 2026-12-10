@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from mail_agent import open_db, received_time
+from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time
 from mail_notifications import (
     KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
     send_test_summary, set_server_baseline,
@@ -23,14 +23,15 @@ class NotificationsTest(unittest.TestCase):
         self.db = self.enterContext(closing(open_db(self.path)))
         self.send = Mock(return_value=(200, 0))
 
-    def insert(self, uidl, seen, received=None, account="account"):
+    def insert(self, uidl, seen, received=None, account="account", *, subject="", body=""):
         with self.db:
-            self.db.execute("""
+            cursor = self.db.execute("""
                 INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
                                       body, summary, first_seen_at, received_at)
-                VALUES (?, ?, '', '', '', '', '', ?, ?, ?)
-            """, (account, uidl, f"요약 {uidl}", seen.isoformat(),
+                VALUES (?, ?, '', 'team@example.com', ?, '', ?, ?, ?, ?)
+            """, (account, uidl, subject, body, f"요약 {uidl}", seen.isoformat(),
                   received.isoformat() if received else None))
+            return cursor.lastrowid
 
     def dispatch(self, now, db=None):
         return dispatch_due(db or self.db, "account", self.send, clock=lambda: now)
@@ -193,21 +194,76 @@ class NotificationsTest(unittest.TestCase):
         self.assertEqual(count["sent"], 1)
         self.assertEqual(self.send.call_args.args[1], renderer.return_value)
 
-    def test_kakao_digest_keeps_each_request_deadline_and_source_within_limit(self):
+    def test_kakao_digest_packs_whole_entries_at_the_200_character_boundary(self):
+        for combined_length in (200, 201):
+            with self.subTest(combined_length=combined_length):
+                sender = Mock(return_value=(200, 0))
+                account = f"boundary-{combined_length}"
+                open_outbox(self.db, account)
+                first_core = "가" * 80
+                first_id = self.insert("first", local(27, 19), account=account,
+                                       subject="RE: 검수 자료", body=first_core)
+                second_id = self.insert("second", local(28, 10), account=account, subject="계약 검토")
+                first = f"검수 자료 · #{first_id}\n{first_core}"
+                second_title = f"계약 검토 · #{second_id}\n"
+                prefix = f"아침 메일 요약 · 2건\n{first}\n{second_title}"
+                second_core = "나" * (combined_length - len(prefix))
+                with self.db:
+                    self.db.execute("UPDATE messages SET body = ? WHERE id = ?", (second_core, second_id))
+
+                counts = dispatch_due(self.db, account, sender, clock=lambda: local(30, 8), text_limit=200,
+                                      render_mail=kakao_mail_renderer(self.path, None),
+                                      render_digest=kakao_digest_renderer(self.path))
+                messages = [call.args[1] for call in sender.call_args_list]
+                if combined_length == 200:
+                    self.assertEqual(messages, [prefix + second_core])
+                else:
+                    header = "아침 메일 요약 · 1건\n"
+                    self.assertEqual(messages, [header + first, header + second_title + second_core])
+                self.assertEqual(counts["sent"], len(messages))
+                self.assertTrue(all(len(message) <= 200 for message in messages))
+
+    def test_kakao_digest_shortens_an_oversized_entry_without_losing_its_mail_id(self):
         open_outbox(self.db, "account")
-        for uidl in ("one", "two", "three", "four"):
-            self.insert(uidl, local(27, 19))
-
-        def render(mail_id, limit):
-            text = f"요청 · {mail_id}번 정산 자료 확인\n기한 · 금요일 15시까지\n출처 [1] · 정산 절차 · 7쪽"
-            return text + ("가" * (limit - len(text)) if mail_id == 4 else "")
-
+        self.insert("long", local(27, 19), subject="긴 검수 자료", body="가" * 350)
         counts = dispatch_due(self.db, "account", self.send, clock=lambda: local(30, 8),
-                             text_limit=200, render_mail=render)
-        self.assertEqual(counts["sent"], 2)
-        messages = [call.args[1] for call in self.send.call_args_list]
-        self.assertTrue(all(len(message) <= 200 for message in messages))
-        for mail_id in (1, 2, 3, 4):
-            self.assertTrue(any(f"요청 · {mail_id}번" in message for message in messages))
-        self.assertEqual(sum(message.count("기한 · 금요일 15시까지") for message in messages), 4)
-        self.assertEqual(sum(message.count("출처 [1] · 정산 절차 · 7쪽") for message in messages), 4)
+                              text_limit=200, render_mail=kakao_mail_renderer(self.path, None),
+                              render_digest=kakao_digest_renderer(self.path))
+        self.assertEqual(counts["sent"], 1)
+        message = self.send.call_args.args[1]
+        header, title, core = message.splitlines()
+        self.assertEqual(header, "아침 메일 요약 · 1건")
+        self.assertEqual(title, "긴 검수 자료 · #1")
+        self.assertTrue(core.startswith("가"))
+        self.assertTrue(core.endswith("…"))
+        self.assertLessEqual(len(message), 200)
+
+    def test_kakao_digest_keeps_forwarded_schedule_and_support_condition_in_core(self):
+        open_outbox(self.db, "account")
+        self.insert("forwarded", local(27, 19), subject="FW: [고객사] DR 전환 지원", body=(
+            "전달된 메시지\n한국 시간: 11/30 01:00~05:00\n"
+            "오픈채팅방에 미리 참여해 주세요. 서비스 정지 및 시작 중 문제가 생길 때만 지원 부탁드립니다.\n"
+            "참여코드: 1234"
+        ))
+        counts = dispatch_due(self.db, "account", self.send, clock=lambda: local(30, 8), text_limit=200,
+                              render_mail=kakao_mail_renderer(self.path, None),
+                              render_digest=kakao_digest_renderer(self.path))
+        self.assertEqual(counts["sent"], 1)
+        _, title, core = self.send.call_args.args[1].splitlines()
+        self.assertEqual(title, "[고객사] DR 전환 지원 · #1")
+        self.assertIn("11/30 01:00~05:00 (한국 시간)", core)
+        self.assertIn("문제가 생길 때만 지원", core)
+        self.assertNotIn("1234", core)
+
+    def test_kakao_digest_includes_a_separate_due_line_in_the_core(self):
+        open_outbox(self.db, "account")
+        self.insert("due", local(27, 19), subject="검수자료 제출",
+                    body="테스트 결과표를 회신해 주세요.\n금요일 15:00까지")
+        counts = dispatch_due(self.db, "account", self.send, clock=lambda: local(30, 8), text_limit=200,
+                              render_mail=kakao_mail_renderer(self.path, None),
+                              render_digest=kakao_digest_renderer(self.path))
+        self.assertEqual(counts["sent"], 1)
+        _, title, core = self.send.call_args.args[1].splitlines()
+        self.assertEqual(title, "검수자료 제출 · #1")
+        self.assertIn("테스트 결과표를 회신해 주세요.", core)
+        self.assertEqual(core.count("금요일 15:00까지"), 1)
