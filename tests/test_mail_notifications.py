@@ -1,11 +1,14 @@
 from contextlib import closing
 from datetime import datetime, timedelta
+from email import policy
+from email.message import EmailMessage
 from pathlib import Path
+import sqlite3
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time
+from mail_agent import kakao_digest_renderer, kakao_mail_renderer, open_db, received_time, sync_mailbox
 from mail_notifications import (
     KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
     send_test_summary, set_server_baseline,
@@ -77,6 +80,59 @@ class NotificationsTest(unittest.TestCase):
         self.assertEqual(self.dispatch(local(30, 8))["sent"], 1)
         first_payload, second_payload = self.send.call_args_list
         self.assertEqual(first_payload, second_payload)
+
+    def test_sqlite_restore_preserves_sent_and_pending_mail_for_restarted_dispatch(self):
+        def collect(db, now, uidls):
+            messages = []
+            for uidl in uidls:
+                message = EmailMessage()
+                message["Subject"] = uidl
+                message.set_content("금요일까지 검수 자료를 제출해 주세요.")
+                messages.append(message.as_bytes(policy=policy.SMTP))
+            mailbox = Mock()
+            mailbox.uidl.return_value = (b"+OK", [f"{number} {uidl}".encode()
+                                                 for number, uidl in enumerate(uidls, 1)], 0)
+            mailbox.retr.side_effect = lambda number: (b"+OK", messages[number - 1].splitlines(), 0)
+            with patch("mail_agent.datetime", wraps=datetime) as mail_clock:
+                mail_clock.now.return_value = now
+                return sync_mailbox(db, mailbox, "account")
+
+        self.assertEqual(self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        backup = self.path.with_suffix(".backup.sqlite3")
+        restored = self.path.with_suffix(".restored.sqlite3")
+        self.addCleanup(backup.unlink, missing_ok=True)
+        self.addCleanup(restored.unlink, missing_ok=True)
+
+        open_outbox(self.db, "account")
+        self.assertTrue(set_server_baseline(self.db, "account", 0, ["existing"]))
+        first = local(30, 9)
+        self.assertEqual(collect(self.db, first, ["existing", "sent", "pending"])["saved"], 3)
+        self.send.side_effect = [(200, 0), (429, 90)]
+        self.assertEqual(self.dispatch(first), {"sent": 1, "retry": 1, "failed": 0})
+        sent_before, pending_before = self.send.call_args_list
+        before_backup = list(self.db.iterdump())
+
+        with closing(sqlite3.connect(backup)) as backup_db:
+            self.db.backup(backup_db)
+            self.assertEqual(list(backup_db.iterdump()), before_backup)
+            with closing(sqlite3.connect(restored)) as restored_db:
+                backup_db.backup(restored_db)
+                self.assertEqual(restored_db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(list(restored_db.iterdump()), before_backup)
+
+        self.send.reset_mock(side_effect=True)
+        with closing(open_db(restored)) as restarted:
+            open_outbox(restarted, "account")
+            later = first + timedelta(minutes=2)
+            self.assertEqual(collect(restarted, later, ["pending", "existing", "sent", "new"]),
+                             {"seen": 4, "saved": 1, "duplicates": 3})
+            self.assertEqual(self.dispatch(later, restarted), {"sent": 2, "retry": 0, "failed": 0})
+            retried, new_delivery = self.send.call_args_list
+            self.assertEqual(retried, pending_before)
+            self.assertIn("new", new_delivery.args[1])
+            self.assertNotIn(sent_before.args[0], [call.args[0] for call in self.send.call_args_list])
+            self.assertEqual(self.dispatch(later, restarted)["sent"], 0)
+            self.assertEqual(self.send.call_count, 2)
 
     def test_received_time_only_uses_matching_trace_host(self):
         trace = "from inbound.example by mx.company.example; Mon, 30 Nov 2026 07:59:00 +0900"

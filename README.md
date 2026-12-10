@@ -176,6 +176,8 @@ POP3_PASSWORD="실제 POP3 비밀번호"
 
 `check`, `sync`, `run`은 프로세스 환경 변수의 `POP3_PASSWORD`를 먼저 읽고, 없으면 `.env`에서 읽습니다. 두 곳 모두에 값이 없으면 대화형 터미널에서 비밀번호를 묻습니다. `.env`와 `mail_agent.local.toml`은 Git에서 제외됩니다.
 
+워커를 정지하거나 DB를 복원할 때는 [워커 운영과 SQLite 복구](docs/worker-recovery.md)의 절차를 따르세요.
+
 ## 개발과 테스트
 
 ```sh
