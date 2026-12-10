@@ -92,18 +92,22 @@ class MailExportTest(unittest.TestCase):
         self.assertIn("2026-12-08T03:00:00Z", text.read_text(encoding="utf-8"))
         self.assertEqual(list(text.parent.iterdir()), [text])
 
-    def test_only_selected_documents_are_saved_with_version_and_evidence(self):
-        self.store_mail()
+    def test_toml_root_preserves_original_mail_and_selected_document_versions(self):
+        raw = self.store_mail()
         docs = self.folder / "업무 문서"
         docs.mkdir()
+        root = self.folder / "업무 보관"
+        (self.folder / "mail_agent.local.toml").write_text(
+            f"[rag]\ndocuments_dir = '{docs.as_posix()}'\n\n[work]\nroot = '{root.as_posix()}'\n",
+            encoding="utf-8",
+        )
         selected = docs / "검수자료 체크리스트.md"
         other = docs / "검수자료 양식.md"
         original = "검수자료 체크리스트 항목은 테스트 결과표입니다.".encode("utf-8")
         selected.write_bytes(original)
         other.write_text("검수자료 체크리스트 양식에는 검수 일자를 적습니다.", encoding="utf-8")
-        options = ("--docs", str(docs))
 
-        reference = self.save(*options, "--reference", str(selected))["documents"][0]
+        reference = self.save("--reference", str(selected))["documents"][0]
         self.assertIsNone(reference["copy"])
         metadata = json.loads(Path(reference["reference"]).read_text(encoding="utf-8"))
         self.assertEqual(metadata["mail_id"], 1)
@@ -113,13 +117,26 @@ class MailExportTest(unittest.TestCase):
         self.assertIn("구간 1", metadata["location"])
         self.assertNotIn(other.name, str(metadata))
 
-        copy = self.save(*options, "--copy", str(selected))["documents"][0]
+        result = self.save("--copy", str(selected))
+        work_folder = root.resolve() / "work-QA-42"
+        mail_folder = work_folder / "mail-1"
+        self.assertEqual(Path(result["work_folder"]), work_folder)
+        self.assertEqual(Path(result["eml"]), mail_folder / "message.eml")
+        self.assertEqual(Path(result["eml"]).read_bytes(), raw)
+        self.assertEqual(Path(result["text"]), mail_folder / "message.txt")
+        self.assertFalse((self.folder / ".mail-agent" / "work").exists())
+        self.assertEqual(len(result["documents"]), 1)
+        copy = result["documents"][0]
         self.assertEqual(copy["reference"], reference["reference"])
-        self.assertEqual(Path(copy["copy"]).read_bytes(), original)
-        self.assertEqual(self.save(*options, "--copy", str(selected))["documents"], [copy])
+        self.assertTrue(Path(copy["reference"]).is_relative_to(mail_folder / "references"))
+        copy_path = mail_folder / "documents" / sha256(original).hexdigest() / selected.name
+        self.assertEqual(Path(copy["copy"]), copy_path)
+        self.assertEqual(copy_path.read_bytes(), original)
+        self.assertEqual(list((mail_folder / "documents").rglob("*.md")), [copy_path])
+        self.assertEqual(self.save("--copy", str(selected)), result)
         version = "검수자료 체크리스트에는 검수 승인서도 첨부합니다.".encode("utf-8")
         selected.write_bytes(version)
-        updated = self.save(*options, "--copy", str(selected))["documents"][0]
+        updated = self.save("--copy", str(selected))["documents"][0]
         self.assertNotEqual(updated["reference"], reference["reference"])
         self.assertEqual(Path(updated["copy"]).read_bytes(), version)
         self.assertEqual(Path(copy["copy"]).read_bytes(), original)
