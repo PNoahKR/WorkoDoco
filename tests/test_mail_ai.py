@@ -1,4 +1,5 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from mail_agent import kakao_mail_renderer, kakao_work_brief_options, load_settings, main, open_db
 from mail_ai import SCHEMA, request_brief
+from mail_notifications import dispatch_due, open_outbox
 
 
 DR_BRIEF = {
@@ -67,6 +69,78 @@ class OllamaPreviewTest(unittest.TestCase):
         self.response.read.return_value = json.dumps({
             "done": True, "done_reason": "stop", "message": {"content": json.dumps(brief)},
         }).encode()
+
+    def run_automatic_send(self, *, digest=False, enabled=True):
+        config = Path(self.args[4])
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write(f'auto_send = {str(enabled).lower()}\n')
+        now = datetime(2026, 12, 11, 2, tzinfo=timezone.utc)
+        sent = []
+
+        def send(_notification_id, text):
+            sent.append(text)
+            return 200, 0
+
+        def worker(path, connection, account_id, settings, sender, interval, limit, **renderers):
+            with closing(open_db(path)) as db:
+                open_outbox(db, account_id)
+                with db:
+                    observed = now - timedelta(days=1) if digest else now
+                    db.execute("UPDATE messages SET first_seen_at = ?", (observed.isoformat(),))
+                    db.execute("UPDATE notification_accounts SET start_after = 0 WHERE account_id = ?", (account_id,))
+                result = dispatch_due(
+                    db, account_id, sender, clock=lambda: now, text_limit=limit, hold_uncertain=True,
+                    render_mail=renderers["render_mail"], render_digest=renderers["render_digest"],
+                )
+                self.assertEqual(result["sent"], 1)
+                self.assertEqual(db.execute("SELECT text FROM notifications").fetchone()["text"], sent[0])
+                result = dispatch_due(
+                    db, account_id, sender, clock=lambda: now, text_limit=limit, hold_uncertain=True,
+                    render_mail=renderers["render_mail"], render_digest=renderers["render_digest"],
+                )
+                self.assertEqual(result["sent"], 0)
+
+        def request_without_write_lock(*args, **kwargs):
+            with closing(open_db(self.db_path)) as another:
+                another.execute("PRAGMA busy_timeout = 0")
+                another.execute("BEGIN IMMEDIATE")
+                another.rollback()
+            if digest:
+                raise ConnectionRefusedError()
+
+        self.ollama.return_value.request.side_effect = request_without_write_lock
+        with (
+            patch("sys.argv", [*self.args[:5], "run"]),
+            patch("mail_agent.pop3_settings", return_value=((), "test")),
+            patch("mail_agent.configured_sender", return_value=(send, 200)),
+            patch("mail_agent.run_notifications", side_effect=worker),
+            redirect_stdout(StringIO()) as output,
+        ):
+            self.assertEqual(main(), 0)
+        self.assertEqual(len(sent), 1)
+        self.assertLessEqual(len(sent[0]), 200)
+        return sent[0], output.getvalue()
+
+    def test_automatic_ollama_queues_and_delivers_verified_summary_once(self):
+        self.respond(DR_BRIEF)
+        text, logs = self.run_automatic_send()
+        self.assertIn(DR_BRIEF["evidence"], text)
+        self.assertIn("Ollama 요약 적용", logs)
+        self.ollama.return_value.request.assert_called_once()
+        self.openai.assert_not_called()
+
+    def test_automatic_digest_uses_local_rules_when_ollama_is_unavailable(self):
+        text, logs = self.run_automatic_send(digest=True)
+        self.assertIn("아침 메일 요약 · 1건", text)
+        self.assertIn("문제가 생길 때만 지원", text)
+        self.assertIn("Ollama 대신 규칙 기반 알림 사용", logs)
+        self.ollama.return_value.request.assert_called_once()
+        self.openai.assert_not_called()
+
+    def test_automatic_send_does_not_call_ollama_when_disabled(self):
+        text, _ = self.run_automatic_send(enabled=False)
+        self.assertIn("문제가 생길 때만 지원", text)
+        self.ollama.assert_not_called()
 
     def use_case(self, number):
         fixture = Path(__file__).with_name("fixtures") / "ollama-preview-cases.json"

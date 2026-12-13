@@ -33,3 +33,4 @@ username = "test@example.com"
 # model = "qwen3.5:2b"
 # port = 11434
 # kakao_brief = true
+# auto_send = false

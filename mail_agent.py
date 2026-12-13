@@ -73,6 +73,7 @@ CONFIG_FIELDS = {
         "model": ("OLLAMA_MODEL", str),
         "port": ("OLLAMA_PORT", int),
         "kakao_brief": ("KAKAO_WORK_BRIEF", bool),
+        "auto_send": ("MAIL_AI_AUTO_SEND", bool),
     },
 }
 
@@ -118,7 +119,7 @@ def load_settings(config_path=None, environ=None, *, include_ai=False, include_p
                 field = CONFIG_FIELDS[name].get(key)
                 if field is None or type(value) is not field[1]:
                     if name == "ai":
-                        raise ValueError("[ai]의 provider와 model은 문자열, port는 정수, kakao_brief는 true 또는 false입니다.")
+                        raise ValueError("[ai]의 provider와 model은 문자열, port는 정수, kakao_brief와 auto_send는 true 또는 false입니다.")
                     raise ValueError(
                         f"[{name}] 설정 항목 또는 값 형식이 올바르지 않습니다. "
                         "예시 파일을 확인하세요. POP3 비밀번호는 .env에 설정하거나 실행 중에 입력하세요."
@@ -745,7 +746,7 @@ def kakao_work_brief_text(mail, details, brief, repeated, limit=TEXT_LIMIT):
     return "\n".join([header, f"- {clip_kakao_text(brief.summary, budget)}", *lines, *metadata, footer])
 
 
-def kakao_mail_renderer(db_path, documents, *, work_brief_options=None):
+def kakao_mail_renderer(db_path, documents, *, work_brief_options=None, summarize_mail=None):
     if documents is not None and not documents.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
 
@@ -760,18 +761,38 @@ def kakao_mail_renderer(db_path, documents, *, work_brief_options=None):
                 if text:
                     return text
         mail, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3, include_original=True)
+        if summarize_mail:
+            brief = summarize_mail(mail)
+            if brief and (text := kakao_preview_text(mail, details, hits, limit, brief=brief)[0]):
+                print(f"메일 #{mail_id} · Ollama 요약 적용", flush=True)
+                return text
+            print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용", flush=True)
         return kakao_preview_text(mail, details, hits, limit)[0]
 
     return render
 
 
-def kakao_digest_renderer(db_path):
+def kakao_digest_renderer(db_path, *, summarize_mail=None):
     def render(mail_id, limit):
         mail, details, _, _ = work_notification_material(db_path, mail_id, None, 3, include_original=True)
         content, preserve_content = kakao_rule_content(mail, details)
         core = " ".join(dict.fromkeys(filter(None, content))) or "원문 확인"
         suffix = f" · #{mail_id}\n"
         budget = limit - len(suffix)
+        if summarize_mail:
+            brief = summarize_mail(mail)
+            if brief:
+                parts = [brief.summary]
+                parts.extend(value for value in (brief.schedule, brief.condition, brief.confirmation)
+                             if value and not any(value in part for part in parts))
+                ai_core = " ".join(parts)
+                if len(ai_core) <= budget - 10:
+                    core, preserve_content = ai_core, True
+                    print(f"메일 #{mail_id} · Ollama 요약 적용", flush=True)
+                else:
+                    brief = None
+            if not brief:
+                print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용", flush=True)
         title_limit = min(52, budget // 2)
         if preserve_content:
             title_limit = min(title_limit, max(1, budget - len(core)))
@@ -853,6 +874,22 @@ def print_work_brief(db_path, mail_id, documents, limit, *, kakao, settings):
     print("\nAI 요약 원문 근거")
     for quote in brief.evidence:
         print(f"- {quote}")
+
+
+def automatic_ollama(settings):
+    enabled = str(settings.get("MAIL_AI_AUTO_SEND", False)).strip().lower() in {"true", "1"}
+    if not enabled:
+        return None
+    if ai_provider(settings) != "ollama":
+        raise ValueError("[ai].auto_send는 provider = \"ollama\"일 때 사용할 수 있습니다.")
+
+    def summarize_mail(mail):
+        try:
+            return request_ai_preview(kakao_mail_excerpts(mail), settings)
+        except ValueError:
+            return None
+
+    return summarize_mail
 
 
 def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_settings=None):
@@ -1021,10 +1058,12 @@ def main():
             settings = load_settings(args.config, include_pop3=True)
             connection, account_id = pop3_settings(settings)
             send, text_limit = configured_sender(settings)
+            summarize_mail = automatic_ollama(settings) if text_limit else None
             render_mail = kakao_mail_renderer(
-                args.db, document_directory(args, settings), work_brief_options=kakao_work_brief_options(settings)
+                args.db, document_directory(args, settings), work_brief_options=kakao_work_brief_options(settings),
+                summarize_mail=summarize_mail
             ) if text_limit else None
-            render_digest = kakao_digest_renderer(args.db) if text_limit else None
+            render_digest = kakao_digest_renderer(args.db, summarize_mail=summarize_mail) if text_limit else None
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
                               new_only=args.new_only or render_mail is not None, render_mail=render_mail,
                               render_digest=render_digest)
