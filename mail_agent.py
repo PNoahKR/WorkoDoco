@@ -20,7 +20,9 @@ import sqlite3
 import ssl
 import sys
 from threading import Event, Thread
+from time import perf_counter
 import tomllib
+from uuid import uuid4
 
 from mail_ai import (
     OLLAMA_DEFAULT_MODEL, OLLAMA_DEFAULT_PORT, redact_excerpt, request_brief, request_ollama_brief,
@@ -36,6 +38,7 @@ from mail_notifications import (
 from mail_search import REQUEST_HEADER, display_text, read_mail, read_mail_db, request_search_terms, search_local
 from mail_summary import Evidence, WorkDetails, analyze_work, relevant_excerpts, summarize, support_window_summary
 
+from mail_worker_log import WorkerLog, elapsed_ms
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
 GROUPWARE_DB = Path(".mail-agent") / "groupware-test.sqlite3"
@@ -320,7 +323,7 @@ def mailbox_uidls(client):
     return entries
 
 
-def sync_mailbox(db, client, account_id, trusted_host=None):
+def sync_mailbox(db, client, account_id, trusted_host=None, *, on_saved=None):
     """Use session-local numbers for RETR and stable UIDLs for persistence."""
     entries = mailbox_uidls(client)
     first_seen = datetime.now(timezone.utc)
@@ -358,6 +361,8 @@ def sync_mailbox(db, client, account_id, trusted_host=None):
             """, mail).fetchone()
             if inserted is not None:
                 save_work(db, inserted["id"], details)
+        if inserted is not None and on_saved is not None:
+            on_saved(inserted["id"])
         key = "saved" if inserted is not None else "duplicates"
         counts[key] += 1
     return counts
@@ -462,9 +467,10 @@ def pop3_settings(settings):
     return (host, port, username, password), account_id
 
 
-def collect_once(db, connection, account_id, settings):
+def collect_once(db, connection, account_id, settings, *, on_saved=None):
     with connect_pop3(*connection, ca_file=settings.get("POP3_CA_FILE")) as client:
-        return sync_mailbox(db, client, account_id, settings.get("POP3_RECEIVED_BY", "").strip())
+        return sync_mailbox(db, client, account_id, settings.get("POP3_RECEIVED_BY", "").strip(),
+                            on_saved=on_saved)
 
 
 def kakao_account(settings):
@@ -489,14 +495,30 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
     stop = Event()
     hold_uncertain = settings.get("MESSENGER_PROVIDER", "webhook").strip().lower() == "kakao"
 
+    log = WorkerLog(path)
+    emit = log.emit
+    print(f"워커 로그 · {log.path}", flush=True)
+    emit("worker_started", provider="kakao" if hold_uncertain else "webhook", poll_seconds=poll_seconds)
+
     def collect():
         while not stop.is_set():
+            started = perf_counter()
+            poll_id = uuid4().hex
+            saved = []
+
+            def on_saved(mail_id):
+                saved.append(mail_id)
+                emit("mail_saved", poll_id=poll_id, mail_id=mail_id)
+
             try:
                 with closing(open_db(path)) as db:
-                    counts = collect_once(db, connection, account_id, settings)
+                    counts = collect_once(db, connection, account_id, settings, on_saved=on_saved)
+                emit("pop3_poll", poll_id=poll_id, status="ok", duration_ms=elapsed_ms(started), **counts)
                 if counts["saved"]:
                     print(f"새 메일 저장 {counts['saved']}건", flush=True)
-            except (OSError, poplib.error_proto, sqlite3.Error, ValueError):
+            except (OSError, poplib.error_proto, sqlite3.Error, ValueError) as error:
+                emit("pop3_poll", poll_id=poll_id, status="failed", duration_ms=elapsed_ms(started),
+                     saved=len(saved), error_type=type(error).__name__)
                 print("POP3 수집에 실패했습니다. 다음 주기에 다시 시도합니다.", file=sys.stderr, flush=True)
             stop.wait(poll_seconds)
 
@@ -515,8 +537,15 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
             if not ready:
                 start_after = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE account_id = ?",
                                          (account_id,)).fetchone()[0]
-                with connect_pop3(*connection, ca_file=settings.get("POP3_CA_FILE")) as client:
-                    uidls = mailbox_uidls(client)
+                started = perf_counter()
+                try:
+                    with connect_pop3(*connection, ca_file=settings.get("POP3_CA_FILE")) as client:
+                        uidls = mailbox_uidls(client)
+                except (OSError, poplib.error_proto, ValueError) as error:
+                    emit("pop3_baseline", status="failed", error_type=type(error).__name__,
+                         duration_ms=elapsed_ms(started))
+                    raise
+                emit("pop3_baseline", status="ok", seen=len(uidls), duration_ms=elapsed_ms(started))
                 if set_server_baseline(db, account_id, start_after, uidls.values(), revision=revision):
                     print(f"최초 발송 기준 저장 완료. 서버에서 확인한 기존 {len(uidls)}통은 발송에서 제외합니다.",
                           flush=True)
@@ -526,7 +555,7 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
         try:
             while not stop.is_set():
                 counts = dispatch_due(db, account_id, send, text_limit=text_limit, render_mail=render_mail,
-                                      render_digest=render_digest, hold_uncertain=hold_uncertain)
+                                      render_digest=render_digest, hold_uncertain=hold_uncertain, emit=emit)
                 if counts["sent"] or counts["retry"] or counts["failed"]:
                     print(f"메신저 발송 {counts['sent']}건, 재시도 대기 {counts['retry']}건, "
                           f"영구 실패 {counts['failed']}건", flush=True)

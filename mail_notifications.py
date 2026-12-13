@@ -6,8 +6,11 @@ from email.utils import parsedate_to_datetime
 import http.client
 import json
 import ssl
+from time import perf_counter
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from mail_worker_log import elapsed_ms
 
 
 KST = timezone(timedelta(hours=9))
@@ -229,7 +232,7 @@ def work_digest_batches(rows, render_entry, text_limit, *, separator="\n\n"):
         yield group, header(len(group)) + separator.join(messages)
 
 
-def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, render_digest=None):
+def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, render_digest=None, emit=None):
     if not during_work_hours(now):
         return
     local_date = now.astimezone(KST).date()
@@ -288,6 +291,7 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
     if not jobs:
         return
 
+    queued = []
     with db:
         db.execute("BEGIN IMMEDIATE")
         eligible = {row["id"] for row in db.execute(f"SELECT m.id {unqueued}", (account_id,))}
@@ -301,13 +305,20 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
                 INSERT INTO notifications (id, account_id, kind, text, text_limit, body_format)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (notification_id, account_id, kind, text, text_limit, body_format))
+            entries = [
+                (row["id"], notification_id, *summaries.get(row["id"], ("rules", "not_configured")))
+                for row in group
+            ]
             db.executemany("""
                 INSERT INTO notification_messages (message_row_id, notification_id, summary_source, fallback_reason)
                 VALUES (?, ?, ?, ?)
-            """, [
-                (row["id"], notification_id, *summaries.get(row["id"], ("rules", "not_configured")))
-                for row in group
-            ])
+            """, entries)
+            if emit is not None:
+                queued.extend(entries)
+
+    for mail_id, notification_id, source, reason in queued:
+        emit("summary_selected", mail_id=mail_id, notification_id=notification_id,
+             summary_source=source, fallback_reason=reason)
 
 
 def list_summary_history(db, limit):
@@ -450,8 +461,9 @@ def make_webhook(url, *, ca_file=None, flow_token=None):
 
 
 def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc), *, text_limit=None,
-                 render_mail=None, render_digest=None, hold_uncertain=False):
-    queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail, render_digest=render_digest)
+                 render_mail=None, render_digest=None, hold_uncertain=False, emit=None):
+    queue_summaries(db, account_id, clock(), text_limit, render_mail=render_mail,
+                    render_digest=render_digest, emit=emit)
     counts = {"sent": 0, "retry": 0, "failed": 0}
     if hold_uncertain:
         counts["awaiting_confirmation"] = 0
@@ -471,6 +483,13 @@ def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc),
                     WHERE id = ? AND attempts = ? AND status = ?
                 """, (attempt - 1, row["id"], attempt, claimed_status))
             break
+        if emit is not None:
+            mail_ids = [entry["message_row_id"] for entry in db.execute("""
+                SELECT message_row_id FROM notification_messages
+                WHERE notification_id = ? ORDER BY message_row_id
+            """, (row["id"],))]
+            emit("send_attempt", notification_id=row["id"], mail_ids=mail_ids, attempt=attempt)
+        started = perf_counter()
         try:
             status, retry_after = send(row["id"], row["text"])
         except (OSError, http.client.HTTPException):
@@ -492,5 +511,9 @@ def dispatch_due(db, account_id, send, clock=lambda: datetime.now(timezone.utc),
                 WHERE id = ? AND attempts = ? AND status = ?
             """, (state, int(clock().timestamp()) + delay if state == "pending" else 0,
                   str(status) if status else "transport_error", row["id"], attempt, claimed_status))
+        if emit is not None:
+            emit("send_result", notification_id=row["id"], mail_ids=mail_ids, attempt=attempt,
+                 status=state, status_code=status or None, duration_ms=elapsed_ms(started),
+                 result=str(status) if status else "transport_error")
         counts[counter] += 1
     return counts

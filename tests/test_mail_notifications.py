@@ -7,12 +7,12 @@ from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
-from uuid import uuid4
 
-from mail_agent import kakao_digest_renderer, kakao_mail_renderer, main, open_db, received_time, run_notifications, sync_mailbox
+from mail_agent import DemoMailbox, kakao_digest_renderer, kakao_mail_renderer, main, open_db, received_time, run_notifications, sync_mailbox
 from mail_kakao import TEXT_LIMIT, make_kakao_sender
 from mail_notifications import (
     KST, RenderedSummary, dispatch_due, list_summary_history, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
@@ -26,8 +26,7 @@ def local(day, hour, minute=0):
 
 class NotificationsTest(unittest.TestCase):
     def setUp(self):
-        self.path = Path(".mail-agent") / f"test-{uuid4().hex}.sqlite3"
-        self.addCleanup(self.path.unlink, missing_ok=True)
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "mail.sqlite3"
         self.db = self.enterContext(closing(open_db(self.path)))
         self.send = Mock(return_value=(200, 0))
 
@@ -43,6 +42,66 @@ class NotificationsTest(unittest.TestCase):
 
     def dispatch(self, now, db=None):
         return dispatch_due(db or self.db, "account", self.send, clock=lambda: now)
+
+    def test_worker_jsonl_links_mail_summary_and_delivery_without_payloads(self):
+        open_outbox(self.db, "account")
+        mail_id = self.insert("first", local(30, 9), body="private message body")
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        send = Mock(return_value=(429, 30))
+        with (
+            patch("mail_agent.Event", return_value=stop),
+            patch("mail_agent.Thread"),
+            patch("mail_agent.dispatch_due", side_effect=lambda *args, **kwargs: dispatch_due(
+                *args, **kwargs, clock=lambda: local(30, 9))),
+            redirect_stdout(StringIO()),
+        ):
+            run_notifications(
+                self.path, ("mail.example.invalid", 995, "secret-user", "secret-pass"),
+                "account", {"MESSENGER_PROVIDER": "kakao"}, send, 120, TEXT_LIMIT,
+                render_mail=lambda *_: RenderedSummary("private notification", "rules", "timeout"),
+            )
+
+        path, = (self.path.parent / "logs").glob("*.jsonl")
+        raw = path.read_text(encoding="utf-8")
+        start, summary, attempt, result = map(json.loads, raw.splitlines())
+        self.assertEqual(start["event"], "worker_started")
+        self.assertEqual((summary["event"], summary["mail_id"], summary["fallback_reason"]),
+                         ("summary_selected", mail_id, "timeout"))
+        self.assertEqual((attempt["event"], attempt["mail_ids"], attempt["attempt"]),
+                         ("send_attempt", [mail_id], 1))
+        self.assertEqual((result["event"], result["status"], result["status_code"]), ("send_result", "pending", 429))
+        self.assertEqual(summary["notification_id"], attempt["notification_id"])
+        self.assertEqual(attempt["notification_id"], result["notification_id"])
+        for secret in ("private", "secret-user", "secret-pass", "mail.example.invalid"):
+            self.assertNotIn(secret, raw)
+
+    def test_worker_jsonl_records_collection_and_excludes_source_data(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True, True]
+        thread = Mock()
+
+        def worker_thread(*, target, daemon):
+            thread.start.side_effect = target
+            return thread
+
+        with (
+            patch("mail_agent.Event", return_value=stop),
+            patch("mail_agent.Thread", side_effect=worker_thread),
+            patch("mail_agent.connect_pop3") as connect,
+            redirect_stdout(StringIO()),
+        ):
+            connect.return_value.__enter__.return_value = DemoMailbox()
+            run_notifications(self.path, (), "account", {}, self.send, 120)
+
+        path, = (self.path.parent / "logs").glob("*.jsonl")
+        raw = path.read_text(encoding="utf-8")
+        _, saved, poll = map(json.loads, raw.splitlines())
+        self.assertEqual((saved["event"], saved["mail_id"]), ("mail_saved", 1))
+        self.assertEqual((poll["event"], poll["status"], poll["seen"], poll["saved"]), ("pop3_poll", "ok", 1, 1))
+        self.assertEqual(poll["poll_id"], saved["poll_id"])
+        self.assertGreaterEqual(poll["duration_ms"], 0)
+        self.assertNotIn("qa@example.invalid", raw)
 
     def test_mixed_digest_keeps_each_mails_summary_source(self):
         open_outbox(self.db, "account")
