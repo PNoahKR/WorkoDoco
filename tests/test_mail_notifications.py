@@ -15,7 +15,7 @@ from uuid import uuid4
 from mail_agent import kakao_digest_renderer, kakao_mail_renderer, main, open_db, received_time, run_notifications, sync_mailbox
 from mail_kakao import TEXT_LIMIT, make_kakao_sender
 from mail_notifications import (
-    KST, dispatch_due, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
+    KST, RenderedSummary, dispatch_due, list_summary_history, make_webhook, open_outbox, queue_summaries, refresh_unsent_summaries,
     send_test_summary, set_server_baseline,
 )
 
@@ -43,6 +43,28 @@ class NotificationsTest(unittest.TestCase):
 
     def dispatch(self, now, db=None):
         return dispatch_due(db or self.db, "account", self.send, clock=lambda: now)
+
+    def test_mixed_digest_keeps_each_mails_summary_source(self):
+        open_outbox(self.db, "account")
+        first = self.insert("first", local(27, 19))
+        second = self.insert("second", local(28, 10))
+        rendered = {
+            first: RenderedSummary("첫 메일 Ollama 요약", "ollama"),
+            second: RenderedSummary("둘째 메일 규칙 요약", "rules", "timeout"),
+        }
+
+        counts = dispatch_due(
+            self.db, "account", self.send, clock=lambda: local(30, 8), text_limit=200,
+            render_digest=lambda mail_id, _limit: rendered[mail_id],
+        )
+
+        self.assertEqual(counts["sent"], 1)
+        self.assertIn("첫 메일 Ollama 요약", self.send.call_args.args[1])
+        self.assertIn("둘째 메일 규칙 요약", self.send.call_args.args[1])
+        history = list_summary_history(self.db, 10)
+        self.assertEqual({row["notification_id"] for row in history}, {self.send.call_args.args[0]})
+        self.assertEqual([(row["mail_id"], row["summary_source"], row["fallback_reason"]) for row in history],
+                         [(first, "ollama", None), (second, "rules", "timeout")])
 
     def test_friday_boundary_weekend_and_monday_digest(self):
         open_outbox(self.db, "account")

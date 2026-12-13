@@ -227,6 +227,18 @@ root = 'D:\WorkoDoco\업무보관'
 
 터미널에 메일 번호와 함께 `Ollama 요약 적용` 또는 `Ollama 대신 규칙 기반 알림 사용`이 표시됩니다. 연결 실패, 잘못된 응답, 알림 한도 초과 시 규칙 기반 요약으로 보냅니다. 대기열에 이미 저장된 알림은 저장 당시의 메시지를 사용합니다.
 
+### 자동 알림의 요약 방식 확인하기
+
+워커를 재시작한 뒤, 같은 SQLite DB를 지정해 최근 자동 알림을 확인하세요.
+
+```sh
+./mail-agent --db .mail-agent/groupware-test.sqlite3 notification-history --limit 30
+```
+
+`summary_source`는 `ollama`(일반 요약), `ollama_work_brief`(업무 브리핑), `rules`(규칙 기반), `unknown`(이력 기능 도입 전) 중 하나입니다. `status`는 발송 상태입니다. 아침 묶음은 같은 알림 ID 아래 메일별 기록을 반환합니다. `--limit`은 메일 수입니다.
+
+`fallback_reason`에는 `disabled`(설정 꺼짐), `connection_error`(연결 오류), `timeout`(시간 초과), `http_503` 같은 HTTP 상태, `invalid_response`(원문 검증 또는 응답 형식 오류), `message_too_long`(발송 한도 초과) 등이 표시됩니다. 발송용 문구와 요약 이력은 대기열에 함께 저장되며, 재시도 시 같은 기록을 사용합니다. 조회 명령은 DB를 읽기 전용으로 열고 메일 본문을 표시하지 않습니다.
+
 ### 무인 실행에서 POP3 비밀번호 공급하기
 
 예약 작업이나 서비스에서 입력 없이 실행하려면 프로젝트 루트의 `.env`에 아래 값을 설정하세요. `.env`가 없다면 [예시 파일](.env.example)을 복사해서 만들 수 있습니다. 작업 디렉터리는 프로젝트 루트로 지정하세요.

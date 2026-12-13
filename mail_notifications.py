@@ -1,5 +1,6 @@
 """Schedule mail summaries in Korea time and deliver them through a webhook."""
 
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import http.client
@@ -14,6 +15,13 @@ OPENING = time(8)
 CLOSING = time(19)
 DIGEST_SIZE = 10
 CLAIM_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class RenderedSummary:
+    text: str
+    source: str
+    fallback_reason: str | None = None
 
 
 def during_work_hours(value):
@@ -50,7 +58,9 @@ def open_outbox(db, account_id):
             ON notifications(account_id, status, next_attempt);
         CREATE TABLE IF NOT EXISTS notification_messages (
             message_row_id INTEGER PRIMARY KEY,
-            notification_id TEXT NOT NULL REFERENCES notifications(id)
+            notification_id TEXT NOT NULL REFERENCES notifications(id),
+            summary_source TEXT,
+            fallback_reason TEXT
         );
     """)
     with db:
@@ -60,6 +70,11 @@ def open_outbox(db, account_id):
             db.execute("ALTER TABLE notifications ADD COLUMN text_limit INTEGER")
         if "body_format" not in columns:
             db.execute("ALTER TABLE notifications ADD COLUMN body_format TEXT NOT NULL DEFAULT 'summary'")
+        link_columns = {row["name"] for row in db.execute("PRAGMA table_info(notification_messages)")}
+        if "summary_source" not in link_columns:
+            db.execute("ALTER TABLE notification_messages ADD COLUMN summary_source TEXT")
+        if "fallback_reason" not in link_columns:
+            db.execute("ALTER TABLE notification_messages ADD COLUMN fallback_reason TEXT")
         account_columns = {row["name"] for row in db.execute("PRAGMA table_info(notification_accounts)")}
         if "server_baseline_ready" not in account_columns:
             db.execute("ALTER TABLE notification_accounts ADD COLUMN server_baseline_ready INTEGER NOT NULL DEFAULT 0")
@@ -243,10 +258,21 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
             digest.append(row)
 
     jobs = []
+    summaries = {}
+
+    def render_text(render, mail_id, limit):
+        result = render(mail_id, limit)
+        if isinstance(result, RenderedSummary):
+            summaries[mail_id] = (result.source, result.fallback_reason)
+            return result.text
+        return result
+
     if render_digest or render_mail:
         separator = "\n" if render_digest else "\n\n"
-        for group, text in work_digest_batches(digest, render_digest or render_mail, text_limit,
-                                               separator=separator):
+        def render_entry(mail_id, limit):
+            return render_text(render_digest or render_mail, mail_id, limit)
+
+        for group, text in work_digest_batches(digest, render_entry, text_limit, separator=separator):
             jobs.append(("digest", group, text))
     else:
         digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
@@ -255,7 +281,7 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
             jobs.append(("digest", group, notification_text("digest", group, text_limit)))
     for row in individual:
         if render_mail:
-            text = render_mail(row["id"], text_limit)
+            text = render_text(render_mail, row["id"], text_limit)
         else:
             text = notification_text("individual", [row], text_limit)
         jobs.append(("individual", [row], text))
@@ -275,8 +301,29 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
                 INSERT INTO notifications (id, account_id, kind, text, text_limit, body_format)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (notification_id, account_id, kind, text, text_limit, body_format))
-            db.executemany("INSERT INTO notification_messages VALUES (?, ?)",
-                           [(row["id"], notification_id) for row in group])
+            db.executemany("""
+                INSERT INTO notification_messages (message_row_id, notification_id, summary_source, fallback_reason)
+                VALUES (?, ?, ?, ?)
+            """, [
+                (row["id"], notification_id, *summaries.get(row["id"], ("rules", "not_configured")))
+                for row in group
+            ])
+
+
+def list_summary_history(db, limit):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(notification_messages)")}
+    if not columns:
+        return []
+    source = "COALESCE(nm.summary_source, 'unknown')" if "summary_source" in columns else "'unknown'"
+    reason = "nm.fallback_reason" if "fallback_reason" in columns else "NULL"
+    return [dict(row) for row in db.execute(f"""
+        SELECT n.id AS notification_id, n.kind, n.status, nm.message_row_id AS mail_id,
+               {source} AS summary_source, {reason} AS fallback_reason
+        FROM notifications n
+        JOIN notification_messages nm ON nm.notification_id = n.id
+        ORDER BY n.rowid DESC, nm.message_row_id
+        LIMIT ?
+    """, (limit,))]
 
 
 def recover_uncertain_notifications(db, account_id):

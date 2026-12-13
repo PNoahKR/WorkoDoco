@@ -121,11 +121,26 @@ class OllamaPreviewTest(unittest.TestCase):
         self.assertLessEqual(len(sent[0]), 200)
         return sent[0], output.getvalue()
 
+    def assert_summary_history(self, source, reason, kind="individual"):
+        with (
+            patch("sys.argv", ["mail-agent", "--db", str(self.db_path), "notification-history"]),
+            redirect_stdout(StringIO()) as output,
+        ):
+            self.assertEqual(main(), 0)
+        rows = json.loads(output.getvalue())["notifications"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "sent")
+        self.assertEqual(rows[0]["mail_id"], 1)
+        self.assertEqual(rows[0]["kind"], kind)
+        self.assertEqual(rows[0]["summary_source"], source)
+        self.assertEqual(rows[0]["fallback_reason"], reason)
+
     def test_automatic_ollama_queues_and_delivers_verified_summary_once(self):
         self.respond(DR_BRIEF)
         text, logs = self.run_automatic_send()
         self.assertIn(DR_BRIEF["evidence"], text)
         self.assertIn("Ollama 요약 적용", logs)
+        self.assert_summary_history("ollama", None)
         self.ollama.return_value.request.assert_called_once()
         self.openai.assert_not_called()
 
@@ -134,11 +149,13 @@ class OllamaPreviewTest(unittest.TestCase):
         self.assertIn("아침 메일 요약 · 1건", text)
         self.assertIn("문제가 생길 때만 지원", text)
         self.assertIn("Ollama 대신 규칙 기반 알림 사용", logs)
+        self.assert_summary_history("rules", "connection_error", "digest")
         self.ollama.return_value.request.assert_called_once()
         self.openai.assert_not_called()
 
     def test_automatic_send_does_not_call_ollama_when_disabled(self):
         text, _ = self.run_automatic_send(enabled=False)
+        self.assert_summary_history("rules", "disabled")
         self.assertIn("문제가 생길 때만 지원", text)
         self.ollama.assert_not_called()
 

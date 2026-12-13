@@ -198,7 +198,13 @@ def ollama_schedule_windows(quotes):
     return windows, schedule_rows
 
 
-def request_ollama_brief(lines, model, port=OLLAMA_DEFAULT_PORT):
+def ollama_failure(report, reason):
+    if report is not None:
+        report(reason)
+    return None
+
+
+def request_ollama_brief(lines, model, port=OLLAMA_DEFAULT_PORT, *, report=None):
     body = sanitized_body(lines)
     rows = body.splitlines()
     quotes = list(dict.fromkeys(line for line in rows if len(line) <= 300 and "[가림]" not in line))
@@ -206,7 +212,7 @@ def request_ollama_brief(lines, model, port=OLLAMA_DEFAULT_PORT):
     quotes_without_windows = [quote for quote in quotes if quote not in schedule_rows]
     evidence = [quote for quote in (quotes_without_windows or quotes) if len(quote) <= 90]
     if not evidence:
-        return None
+        return ollama_failure(report, "no_evidence")
 
     publication_facts = [quote for quote in evidence if PUBLICATION_FACT.search(quote)]
     if publication_facts and not any(REQUEST_FORM.search(quote) for quote in evidence):
@@ -222,25 +228,27 @@ def request_ollama_brief(lines, model, port=OLLAMA_DEFAULT_PORT):
         "properties": {field: {"type": "string", "enum": values} for field, values in choices.items()},
         "required": list(choices),
     }
-    data = ollama_chat(OLLAMA_INSTRUCTIONS, body, schema, model, port)
+    data = ollama_chat(OLLAMA_INSTRUCTIONS, body, schema, model, port, report=report)
+    if data is None:
+        return None
     if not isinstance(data, dict) or data.keys() != choices.keys():
-        return None
+        return ollama_failure(report, "invalid_response")
     if any(data[field] not in values for field, values in choices.items()):
-        return None
+        return ollama_failure(report, "invalid_response")
     if len(windows) == 1 and not data["schedule"]:
         data["schedule"] = windows[0]
     return MailBrief(summary=data["evidence"], **data)
 
 
-def request_ollama_work_brief(lines, subject, model, port=OLLAMA_DEFAULT_PORT):
+def request_ollama_work_brief(lines, subject, model, port=OLLAMA_DEFAULT_PORT, *, report=None):
     if model.strip().lower().endswith((":cloud", "-cloud")):
-        return None
+        return ollama_failure(report, "invalid_configuration")
     rows = tuple(
         line for line in sanitized_body(PHONE.sub("[가림]", line) for line in lines).splitlines()
         if "[가림]" not in line
     )
     if not rows:
-        return None
+        return ollama_failure(report, "no_evidence")
     title = redact_excerpt(PHONE.sub("[가림]", subject))[:200]
     numbered_lines = "\n".join(f"{number}. {line}" for number, line in enumerate(rows, 1))
     action_lines = [number for number, line in enumerate(rows, 1)
@@ -251,33 +259,35 @@ def request_ollama_work_brief(lines, subject, model, port=OLLAMA_DEFAULT_PORT):
                        "action": {"type": "integer", "enum": [0, *action_lines]}},
     }
     data = ollama_chat(WORK_BRIEF_INSTRUCTIONS, f"제목: {title}\n\n본문:\n{numbered_lines}",
-                       schema, model, port, timeout=25, max_tokens=450)
+                       schema, model, port, timeout=25, max_tokens=450, report=report)
+    if data is None:
+        return None
     if not isinstance(data, dict) or data.keys() != set(WORK_BRIEF_SCHEMA["required"]):
-        return None
+        return ollama_failure(report, "invalid_response")
     if not isinstance(data["evidence"], list) or not 1 <= len(data["evidence"]) <= 4:
-        return None
+        return ollama_failure(report, "invalid_response")
     if any(type(number) is not int or not 1 <= number <= len(rows) for number in data["evidence"]):
-        return None
+        return ollama_failure(report, "invalid_response")
     action_id = data["action"]
     if type(action_id) is not int or action_id not in (0, *action_lines):
-        return None
+        return ollama_failure(report, "invalid_response")
     if not isinstance(data["summary"], str) or len(data["summary"]) > 300:
-        return None
+        return ollama_failure(report, "invalid_response")
     summary = " ".join(data["summary"].split())
     if (not summary or len(summary) > 130 or summary != redact_excerpt(summary) or PHONE.search(summary)
             or "[가림]" in summary):
-        return None
+        return ollama_failure(report, "invalid_response")
     evidence = tuple(rows[number - 1] for number in dict.fromkeys(data["evidence"]))
     output_numbers = {token.replace(",", "") for token in NUMERIC_TOKEN.findall(summary)}
     source_numbers = {token.replace(",", "") for line in (*evidence, title) for token in NUMERIC_TOKEN.findall(line)}
     if output_numbers - source_numbers:
-        return None
+        return ollama_failure(report, "invalid_response")
     source = " ".join(evidence)
     if ((REQUEST_CLAIM.search(summary) and not (REQUEST_CLAIM.search(source) or REQUEST_FORM.search(source)))
             or (POSSIBILITY.search(source) and not POSSIBILITY.search(summary))):
         first, *rest = evidence
         if len(first) > 130:
-            return None
+            return ollama_failure(report, "invalid_response")
         summary = first
         for line in rest:
             if len(summary) + 1 + len(line) <= 130:
@@ -288,7 +298,7 @@ def request_ollama_work_brief(lines, subject, model, port=OLLAMA_DEFAULT_PORT):
     return WorkBrief(summary, action, (*evidence, action) if action and action not in evidence else evidence)
 
 
-def ollama_chat(instructions, body, schema, model, port, *, timeout=90, max_tokens=700):
+def ollama_chat(instructions, body, schema, model, port, *, timeout=90, max_tokens=700, report=None):
     payload = {
         "model": model,
         "messages": [
@@ -307,12 +317,17 @@ def ollama_chat(instructions, body, schema, model, port, *, timeout=90, max_toke
         })
         response = conn.getresponse()
         if response.status != 200:
-            return None
+            return ollama_failure(report, f"http_{response.status}")
         result = json.loads(response.read(256_000))
         if result["done"] is not True or result.get("done_reason") == "length":
-            return None
-        return json.loads(result["message"]["content"])
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
-        return None
+            return ollama_failure(report, "incomplete_response")
+        data = json.loads(result["message"]["content"])
+        return data if data is not None else ollama_failure(report, "invalid_response")
+    except TimeoutError:
+        return ollama_failure(report, "timeout")
+    except (OSError, http.client.HTTPException):
+        return ollama_failure(report, "connection_error")
+    except (ValueError, KeyError, TypeError):
+        return ollama_failure(report, "invalid_response")
     finally:
         conn.close()

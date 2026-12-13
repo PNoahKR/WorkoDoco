@@ -29,7 +29,7 @@ from mail_ai import (
 from mail_export import save_work_folder
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
 from mail_notifications import (
-    dispatch_due, list_uncertain_notifications, make_webhook, open_outbox, recover_uncertain_notifications,
+    RenderedSummary, dispatch_due, list_summary_history, list_uncertain_notifications, make_webhook, open_outbox, recover_uncertain_notifications,
     refresh_unsent_summaries, resolve_uncertain_notification, send_test_summary,
     set_server_baseline,
 )
@@ -746,41 +746,52 @@ def kakao_work_brief_text(mail, details, brief, repeated, limit=TEXT_LIMIT):
     return "\n".join([header, f"- {clip_kakao_text(brief.summary, budget)}", *lines, *metadata, footer])
 
 
-def kakao_mail_renderer(db_path, documents, *, work_brief_options=None, summarize_mail=None):
+def kakao_mail_renderer(db_path, documents, *, work_brief_options=None, summarize_mail=None, audit=False):
     if documents is not None and not documents.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
 
     def render(mail_id, limit):
+        failures = []
         if work_brief_options is not None:
             mail, details, _, _ = work_notification_material(
                 db_path, mail_id, None, 3, include_original=True, include_receipt=True
             )
-            brief = request_ollama_work_brief(kakao_mail_excerpts(mail), mail["subject"], *work_brief_options)
+            brief = request_ollama_work_brief(
+                kakao_mail_excerpts(mail), mail["subject"], *work_brief_options,
+                report=lambda reason: failures.append(f"work_brief:{reason}"),
+            )
             if brief:
                 text = kakao_work_brief_text(mail, details, brief, repeated_mail_id(db_path, mail), limit)
                 if text:
-                    return text
+                    return RenderedSummary(text, "ollama_work_brief") if audit else text
+                failures.append("work_brief:message_too_long")
         mail, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3, include_original=True)
         if summarize_mail:
-            brief = summarize_mail(mail)
-            if brief and (text := kakao_preview_text(mail, details, hits, limit, brief=brief)[0]):
-                print(f"메일 #{mail_id} · Ollama 요약 적용", flush=True)
-                return text
-            print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용", flush=True)
-        return kakao_preview_text(mail, details, hits, limit)[0]
+            brief = summarize_mail(mail, failures.append)
+            if brief:
+                text = kakao_preview_text(mail, details, hits, limit, brief=brief)[0]
+                if text:
+                    print(f"메일 #{mail_id} · Ollama 요약 적용", flush=True)
+                    return RenderedSummary(text, "ollama") if audit else text
+                failures.append("message_too_long")
+        if failures:
+            print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용 ({', '.join(failures)})", flush=True)
+        text = kakao_preview_text(mail, details, hits, limit)[0]
+        return RenderedSummary(text, "rules", ", ".join(failures) or "disabled") if audit else text
 
     return render
 
 
-def kakao_digest_renderer(db_path, *, summarize_mail=None):
+def kakao_digest_renderer(db_path, *, summarize_mail=None, audit=False):
     def render(mail_id, limit):
         mail, details, _, _ = work_notification_material(db_path, mail_id, None, 3, include_original=True)
         content, preserve_content = kakao_rule_content(mail, details)
         core = " ".join(dict.fromkeys(filter(None, content))) or "원문 확인"
         suffix = f" · #{mail_id}\n"
         budget = limit - len(suffix)
+        source, failures = "rules", []
         if summarize_mail:
-            brief = summarize_mail(mail)
+            brief = summarize_mail(mail, failures.append)
             if brief:
                 parts = [brief.summary]
                 parts.extend(value for value in (brief.schedule, brief.condition, brief.confirmation)
@@ -788,11 +799,12 @@ def kakao_digest_renderer(db_path, *, summarize_mail=None):
                 ai_core = " ".join(parts)
                 if len(ai_core) <= budget - 10:
                     core, preserve_content = ai_core, True
+                    source = "ollama"
                     print(f"메일 #{mail_id} · Ollama 요약 적용", flush=True)
                 else:
-                    brief = None
-            if not brief:
-                print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용", flush=True)
+                    failures.append("message_too_long")
+            if failures:
+                print(f"메일 #{mail_id} · Ollama 대신 규칙 기반 알림 사용 ({', '.join(failures)})", flush=True)
         title_limit = min(52, budget // 2)
         if preserve_content:
             title_limit = min(title_limit, max(1, budget - len(core)))
@@ -805,7 +817,9 @@ def kakao_digest_renderer(db_path, *, summarize_mail=None):
             available = core_limit - len(tail)
             if available >= (len(core) if preserve_content else 1):
                 core = clip_kakao_text(core, available) + tail
-        return title + suffix + clip_kakao_text(core, core_limit)
+        text = title + suffix + clip_kakao_text(core, core_limit)
+        reason = (", ".join(failures) or "disabled") if source == "rules" else None
+        return RenderedSummary(text, source, reason) if audit else text
 
     return render
 
@@ -883,11 +897,13 @@ def automatic_ollama(settings):
     if ai_provider(settings) != "ollama":
         raise ValueError("[ai].auto_send는 provider = \"ollama\"일 때 사용할 수 있습니다.")
 
-    def summarize_mail(mail):
+    def summarize_mail(mail, report):
         try:
-            return request_ai_preview(kakao_mail_excerpts(mail), settings)
+            options = ollama_options(settings)
         except ValueError:
+            report("invalid_configuration")
             return None
+        return request_ollama_brief(kakao_mail_excerpts(mail), *options, report=report)
 
     return summarize_mail
 
@@ -967,6 +983,8 @@ def main():
     outcome = resolve.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--received", action="store_true", help="수신이 확인되어 발송 완료 처리")
     outcome.add_argument("--not-received", action="store_true", help="미수신이 확인되어 워커 재시도 허용")
+    history = commands.add_parser("notification-history", help="최근 자동 알림의 요약 방식과 대체 사유 조회")
+    history.add_argument("--limit", type=int, default=30, help="표시할 메일 수")
     runner = commands.add_parser("run", help="POP3S 주기 수집과 업무시간 메신저 알림")
     runner.add_argument("--poll-seconds", type=int, default=120)
     runner.add_argument("--new-only", action="store_true", help="최초 실행 시 서버에 있던 메일을 알림에서 제외")
@@ -995,6 +1013,11 @@ def main():
     work.add_argument("--reference", type=Path, action="append", default=[], help="출처만 저장할 관련 문서 경로")
     work.add_argument("--copy", type=Path, action="append", default=[], help="사본도 저장할 관련 문서 경로")
     args = parser.parse_args()
+    if args.command == "notification-history":
+        if args.db is None or not args.db.is_file():
+            history.error("--db로 워커가 사용하는 기존 SQLite DB를 지정하세요.")
+        if args.limit < 1:
+            history.error("--limit은 1 이상이어야 합니다.")
     if args.command == "notification-review" and (args.db is None or not args.db.is_file()):
         review.error("--db로 워커가 사용하는 기존 SQLite DB를 지정하세요.")
     if args.db is None:
@@ -1061,12 +1084,16 @@ def main():
             summarize_mail = automatic_ollama(settings) if text_limit else None
             render_mail = kakao_mail_renderer(
                 args.db, document_directory(args, settings), work_brief_options=kakao_work_brief_options(settings),
-                summarize_mail=summarize_mail
+                summarize_mail=summarize_mail, audit=True
             ) if text_limit else None
-            render_digest = kakao_digest_renderer(args.db, summarize_mail=summarize_mail) if text_limit else None
+            render_digest = kakao_digest_renderer(args.db, summarize_mail=summarize_mail, audit=True) if text_limit else None
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
                               new_only=args.new_only or render_mail is not None, render_mail=render_mail,
                               render_digest=render_digest)
+        elif args.command == "notification-history":
+            with closing(sqlite3.connect(f"{args.db.resolve().as_uri()}?mode=ro", uri=True, timeout=30)) as db:
+                db.row_factory = sqlite3.Row
+                print_json({"notifications": list_summary_history(db, args.limit)})
         elif args.command == "notification-review":
             mode = "ro" if args.review_action == "list" else "rw"
             with closing(sqlite3.connect(f"{args.db.resolve().as_uri()}?mode={mode}", uri=True, timeout=30)) as db:
