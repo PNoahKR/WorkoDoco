@@ -102,7 +102,7 @@ cp mail_agent.example.toml mail_agent.local.toml
 
 ### AI 요약과 기존 알림 비교하기
 
-AI 요약은 `preview --kakao --ai`에서만 실행합니다. 원문 근거와 기존 발췌 미리보기를 함께 표시하고, 모델 응답을 사용할 수 없으면 기존 미리보기를 표시합니다. 카카오톡 테스트 발송과 자동 발송은 기존 규칙 기반 요약을 사용합니다.
+`preview --kakao --ai`는 AI 발췌와 원문 근거를 기존 미리보기와 함께 표시합니다. 모델 응답을 사용할 수 없으면 기존 미리보기를 표시합니다. 카카오톡 발송에도 로컬 AI를 사용하려면 아래 업무 브리핑을 켜세요.
 
 모델에는 메일 본문에서 고른 구절을 전달하며 URL, 이메일 주소와 인식한 접속 코드는 가립니다. 일반 첨부파일, 메일 헤더, 검색 문서는 모델 입력에서 제외합니다.
 
@@ -127,6 +127,19 @@ Windows에서 가상 메일을 만들고 요약을 비교할 수 있습니다. �
 .\mail-agent.cmd --db .mail-agent/preview-demo.sqlite3 demo
 .\mail-agent.cmd --db .mail-agent/preview-demo.sqlite3 preview 1 --kakao --ai
 ```
+
+#### Ollama 업무 브리핑
+
+업무 브리핑은 메일의 핵심을 짧은 문장으로 정리하고, 원문에 명시된 요청과 기한을 함께 표시합니다. 담당자가 확인되지 않은 요청은 카드에 `담당 확인`으로 표시합니다. 최근 같은 계정에서 보낸 사람·제목·본문이 같은 메일은 앞선 메일 번호를 표시합니다. 메일 원문과 두 메일의 조회 번호는 각각 유지합니다.
+
+```powershell
+.\mail-agent.cmd preview 42 --work-brief
+.\mail-agent.cmd preview 42 --kakao --work-brief
+```
+
+첫 명령은 터미널에서 전체 요약과 원문 근거를 보여 줍니다. 두 번째는 200자 카카오톡 카드와 원문 근거를 터미널에 함께 표시합니다. 두 명령 모두 발송 없이 실행합니다.
+
+단건 자동 알림과 테스트 발송에도 같은 브리핑을 쓰려면 `mail_agent.local.toml`의 `[ai]`에 `kakao_brief = true`를 추가하고 워커를 다시 시작하세요. `provider = "ollama"`가 필요합니다. 모델을 쓸 수 없거나 응답이 검증을 통과하지 못하면 기존 카드로 발송합니다. 아침 묶음은 제목·핵심·메일 번호 형식을 사용합니다.
 
 #### OpenAI API 미리보기
 

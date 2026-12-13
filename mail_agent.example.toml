@@ -32,3 +32,4 @@ username = "test@example.com"
 # provider = "ollama"
 # model = "qwen3.5:2b"
 # port = 11434
+# kakao_brief = true

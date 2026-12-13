@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from mail_agent import load_settings, main, open_db
+from mail_agent import kakao_mail_renderer, kakao_work_brief_options, load_settings, main, open_db
 from mail_ai import SCHEMA, request_brief
 
 
@@ -151,6 +151,38 @@ class OllamaPreviewTest(unittest.TestCase):
                 preview, errors = self.preview("--ai")
                 self.assertEqual(preview, baseline)
                 self.assertIn("기존 미리보기를 표시합니다.", errors)
+        self.openai.assert_not_called()
+
+    def test_work_brief_preview_matches_notification_and_marks_exact_repeat(self):
+        with closing(open_db(self.db_path)) as db, db:
+            for uidl, body in (("request", "검수자료를 제출해 주세요.\n회신 기한: 금요일 15:00"),
+                               ("repeat", "검수자료를 제출해 주세요.\n회신 기한: 금요일 15:00"),
+                               ("updated", "검수자료를 제출해 주세요.\n회신 기한: 금요일 16:00")):
+                db.execute("""
+                    INSERT INTO messages (account_id, uidl, message_id, sender, subject, date_header,
+                                          body, summary, first_seen_at)
+                    VALUES ('test', ?, '', '가상 담당자', '검수자료 요청', '', ?, '', '')
+                """, (uidl, body))
+        self.args[self.args.index("preview") + 1] = "3"
+        self.respond({"summary": "검수자료 제출 요청이 들어왔습니다.", "action": 1, "evidence": [1]})
+        preview, errors = self.preview("--work-brief")
+        card = preview.split("\n\nAI 요약 원문 근거", 1)[0]
+        self.assertEqual(errors, "")
+        self.assertIn("검수자료 제출 요청이 들어왔습니다.", card)
+        self.assertIn("조치 요청(담당 확인) · 검수자료를 제출해 주세요.", card)
+        self.assertIn("기한 · 금요일 15:00", card)
+        self.assertIn("동일 본문 · #2", card)
+        self.assertTrue(card.endswith("메일 #3"))
+        self.assertLessEqual(len(card), 200)
+        renderer = kakao_mail_renderer(
+            self.db_path, None,
+            work_brief_options=kakao_work_brief_options({"MAIL_AI_PROVIDER": "ollama", "KAKAO_WORK_BRIEF": True}),
+        )
+        self.assertEqual(renderer(3, 200), card)
+        self.assertNotIn("동일 본문", renderer(4, 200))
+
+        self.response.status = 503
+        self.assertEqual(renderer(3, 200), kakao_mail_renderer(self.db_path, None)(3, 200))
         self.openai.assert_not_called()
 
 

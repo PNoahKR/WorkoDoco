@@ -24,6 +24,7 @@ import tomllib
 
 from mail_ai import (
     OLLAMA_DEFAULT_MODEL, OLLAMA_DEFAULT_PORT, redact_excerpt, request_brief, request_ollama_brief,
+    request_ollama_work_brief,
 )
 from mail_export import save_work_folder
 from mail_kakao import TEXT_LIMIT, KakaoAccount, make_kakao_sender
@@ -32,7 +33,7 @@ from mail_notifications import (
     refresh_unsent_summaries, resolve_uncertain_notification, send_test_summary,
     set_server_baseline,
 )
-from mail_search import REQUEST_HEADER, display_text, read_mail, request_search_terms, search_local
+from mail_search import REQUEST_HEADER, display_text, read_mail, read_mail_db, request_search_terms, search_local
 from mail_summary import Evidence, WorkDetails, analyze_work, relevant_excerpts, summarize, support_window_summary
 
 
@@ -71,6 +72,7 @@ CONFIG_FIELDS = {
         "provider": ("MAIL_AI_PROVIDER", str),
         "model": ("OLLAMA_MODEL", str),
         "port": ("OLLAMA_PORT", int),
+        "kakao_brief": ("KAKAO_WORK_BRIEF", bool),
     },
 }
 
@@ -116,7 +118,7 @@ def load_settings(config_path=None, environ=None, *, include_ai=False, include_p
                 field = CONFIG_FIELDS[name].get(key)
                 if field is None or type(value) is not field[1]:
                     if name == "ai":
-                        raise ValueError("[ai] 설정의 provider와 model은 문자열, port는 정수로 지정하세요.")
+                        raise ValueError("[ai]의 provider와 model은 문자열, port는 정수, kakao_brief는 true 또는 false입니다.")
                     raise ValueError(
                         f"[{name}] 설정 항목 또는 값 형식이 올바르지 않습니다. "
                         "예시 파일을 확인하세요. POP3 비밀번호는 .env에 설정하거나 실행 중에 입력하세요."
@@ -657,8 +659,9 @@ def kakao_preview_text(mail, details, hits, limit=TEXT_LIMIT, *, brief=None):
     return text, displayed
 
 
-def work_notification_material(db_path, mail_id, documents, limit, *, include_original=False):
-    mail = read_mail(db_path, mail_id, include_work=True, include_original=include_original)
+def work_notification_material(db_path, mail_id, documents, limit, *, include_original=False, include_receipt=False):
+    mail = read_mail(db_path, mail_id, include_work=True, include_original=include_original,
+                     include_receipt=include_receipt)
     if mail["requests_json"] is None:
         details = work_from_saved_mail(mail)
     else:
@@ -698,11 +701,64 @@ def select_work_documents(args, settings):
     return [(by_path[path], copy) for path, copy in selections.items()]
 
 
-def kakao_mail_renderer(db_path, documents):
+def repeated_mail_id(db_path, mail):
+    if not mail["account_id"] or not mail["body"].strip():
+        return None
+    with read_mail_db(db_path) as db:
+        match = db.execute("""
+            SELECT id FROM (
+                SELECT id, sender, subject, body FROM messages
+                WHERE account_id = ? AND id < ? ORDER BY id DESC LIMIT 50
+            )
+            WHERE sender = ? AND subject = ? AND body = ?
+            ORDER BY id DESC LIMIT 1
+        """, (mail["account_id"], mail["id"], mail["sender"], mail["subject"], mail["body"])).fetchone()
+    return match["id"] if match else None
+
+
+def kakao_work_brief_text(mail, details, brief, repeated, limit=TEXT_LIMIT):
+    sender, address = parseaddr(mail["sender"])
+    header = f"{clip_kakao_text(redact_excerpt(sender) or address or '미상', 18)} · "
+    header += clip_kakao_text(kakao_title(mail["subject"]), 38)
+    footer = f"메일 #{mail['id']}"
+    metadata = [f"기한 · {due}" for due in dict.fromkeys(
+        redact_excerpt(entry.value) for entry in details.deadlines
+    ) if due]
+    if repeated:
+        metadata.append(f"동일 본문 · #{repeated}")
+    assignees = ", ".join(dict.fromkeys(filter(None, (redact_excerpt(entry.value) for entry in details.assignees))))
+    if assignees:
+        metadata.append(f"담당 · {clip_kakao_text(assignees, 22)}")
+    budget = limit - len("\n".join([header, *metadata, footer])) - 3
+    if budget < 18:
+        return None
+    lines = []
+    if brief.action and brief.action != brief.summary and budget >= 50:
+        action_label = "조치 요청 · " if assignees else "조치 요청(담당 확인) · "
+        action_budget = min(65, budget // 2)
+        action = brief.action if len(action_label) + len(brief.action) <= action_budget else "원문 확인"
+        lines.append(action_label + action)
+        budget -= len(lines[0]) + 1
+    elif brief.action and not assignees and budget >= 36:
+        lines.append("요청 있음 · 담당 확인")
+        budget -= len(lines[0]) + 1
+    return "\n".join([header, f"- {clip_kakao_text(brief.summary, budget)}", *lines, *metadata, footer])
+
+
+def kakao_mail_renderer(db_path, documents, *, work_brief_options=None):
     if documents is not None and not documents.is_dir():
         raise ValueError("지정한 문서 폴더가 존재하지 않거나 접근할 수 없습니다.")
 
     def render(mail_id, limit):
+        if work_brief_options is not None:
+            mail, details, _, _ = work_notification_material(
+                db_path, mail_id, None, 3, include_original=True, include_receipt=True
+            )
+            brief = request_ollama_work_brief(kakao_mail_excerpts(mail), mail["subject"], *work_brief_options)
+            if brief:
+                text = kakao_work_brief_text(mail, details, brief, repeated_mail_id(db_path, mail), limit)
+                if text:
+                    return text
         mail, details, hits, _ = work_notification_material(db_path, mail_id, documents, 3, include_original=True)
         return kakao_preview_text(mail, details, hits, limit)[0]
 
@@ -733,14 +789,9 @@ def kakao_digest_renderer(db_path):
     return render
 
 
-def request_ai_preview(excerpts, settings):
-    provider = ai_provider(settings)
-    if provider == "openai":
-        return request_brief(excerpts, settings.get("OPENAI_API_KEY", "").strip(),
-                             settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
-    if provider != "ollama":
-        raise ValueError("[ai] provider 또는 MAIL_AI_PROVIDER는 openai나 ollama로 지정하세요.")
-
+def ollama_options(settings):
+    if ai_provider(settings) != "ollama":
+        raise ValueError("로컬 업무 브리핑에는 [ai] provider = \"ollama\"를 지정하세요.")
     model = settings.get("OLLAMA_MODEL", "").strip() or OLLAMA_DEFAULT_MODEL
     if model.lower().endswith((":cloud", "-cloud")):
         raise ValueError("[ai] model 또는 OLLAMA_MODEL에 로컬 Ollama 모델을 지정하세요.")
@@ -751,7 +802,57 @@ def request_ai_preview(excerpts, settings):
         raise ValueError(port_error) from error
     if not 1 <= port <= 65535:
         raise ValueError(port_error)
-    return request_ollama_brief(excerpts, model, port)
+    return model, port
+
+
+def request_ai_preview(excerpts, settings):
+    provider = ai_provider(settings)
+    if provider == "openai":
+        return request_brief(excerpts, settings.get("OPENAI_API_KEY", "").strip(),
+                             settings.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini")
+    if provider != "ollama":
+        raise ValueError("[ai] provider 또는 MAIL_AI_PROVIDER는 openai나 ollama로 지정하세요.")
+    return request_ollama_brief(excerpts, *ollama_options(settings))
+
+
+def kakao_work_brief_options(settings):
+    enabled = str(settings.get("KAKAO_WORK_BRIEF", False)).strip().lower()
+    if enabled in ("false", "0"):
+        return None
+    if enabled not in ("true", "1"):
+        raise ValueError("[ai] kakao_brief는 true 또는 false로 지정하세요.")
+    return ollama_options(settings)
+
+
+def print_work_brief(db_path, mail_id, documents, limit, *, kakao, settings):
+    options = ollama_options(settings)
+    mail, details, _, _ = work_notification_material(
+        db_path, mail_id, None, 3, include_original=True, include_receipt=True
+    )
+    brief = request_ollama_work_brief(kakao_mail_excerpts(mail), mail["subject"], *options)
+    repeated = repeated_mail_id(db_path, mail) if brief else None
+    card = kakao_work_brief_text(mail, details, brief, repeated) if brief and kakao else None
+    if not brief or (kakao and not card):
+        print("Ollama 업무 브리핑을 사용할 수 없어 기존 미리보기를 표시합니다.", file=sys.stderr)
+        print_preview(db_path, mail_id, documents, limit, kakao=kakao)
+        return
+    if kakao:
+        print(card)
+    else:
+        print(f"{kakao_title(mail['subject'])} · 메일 #{mail_id}")
+        print(brief.summary)
+        if brief.action:
+            label = "조치 요청" if details.assignees else "조치 요청(담당 확인)"
+            print(f"{label} · {brief.action}")
+        for entry in details.assignees:
+            print(f"담당 · {redact_excerpt(entry.value)}")
+        for entry in details.deadlines:
+            print(f"기한 · {redact_excerpt(entry.value)}")
+        if repeated:
+            print(f"동일 본문 · 메일 #{repeated}")
+    print("\nAI 요약 원문 근거")
+    for quote in brief.evidence:
+        print(f"- {quote}")
 
 
 def print_preview(db_path, mail_id, documents, limit, *, kakao=False, ai_settings=None):
@@ -848,6 +949,7 @@ def main():
     preview.add_argument("--limit", type=int, default=3, help="관련 문서 후보 개수")
     preview.add_argument("--kakao", action="store_true", help="카카오톡 200자 알림을 발송 없이 미리보기")
     preview.add_argument("--ai", action="store_true", help="OpenAI API로 요약하고 기존 발췌와 비교")
+    preview.add_argument("--work-brief", action="store_true", help="로컬 Ollama 업무 브리핑 미리보기")
     work = commands.add_parser("save-work", help="메일 원문과 선택한 문서를 업무 폴더에 저장")
     work.add_argument("id", type=int, help="메일 번호")
     work.add_argument("work_id", help="업무 ID")
@@ -873,6 +975,8 @@ def main():
 
     if args.command == "preview" and args.ai and not args.kakao:
         preview.error("--ai는 --kakao와 함께 사용하세요.")
+    if args.command == "preview" and args.ai and args.work_brief:
+        preview.error("--ai와 --work-brief 중 하나만 지정하세요.")
 
     try:
         if args.command == "search":
@@ -883,8 +987,12 @@ def main():
             print_search_hits(hits, skipped)
         elif args.command == "preview":
             settings = load_settings(args.config, include_ai=args.ai)
-            print_preview(args.db, args.id, document_directory(args, settings), args.limit,
-                          kakao=args.kakao, ai_settings=settings if args.ai else None)
+            documents = document_directory(args, settings)
+            if args.work_brief:
+                print_work_brief(args.db, args.id, documents, args.limit, kakao=args.kakao, settings=settings)
+            else:
+                print_preview(args.db, args.id, documents, args.limit,
+                              kakao=args.kakao, ai_settings=settings if args.ai else None)
         elif args.command == "show-mail":
             print_json(read_mail(args.db, args.id))
         elif args.command == "save-work":
@@ -913,7 +1021,9 @@ def main():
             settings = load_settings(args.config, include_pop3=True)
             connection, account_id = pop3_settings(settings)
             send, text_limit = configured_sender(settings)
-            render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None
+            render_mail = kakao_mail_renderer(
+                args.db, document_directory(args, settings), work_brief_options=kakao_work_brief_options(settings)
+            ) if text_limit else None
             render_digest = kakao_digest_renderer(args.db) if text_limit else None
             run_notifications(args.db, connection, account_id, settings, send, args.poll_seconds, text_limit,
                               new_only=args.new_only or render_mail is not None, render_mail=render_mail,
@@ -932,7 +1042,9 @@ def main():
             settings = load_settings(args.config)
             _, _, _, account_id = pop3_identity(settings)
             send, text_limit = configured_sender(settings)
-            render_mail = kakao_mail_renderer(args.db, document_directory(args, settings)) if text_limit else None
+            render_mail = kakao_mail_renderer(
+                args.db, document_directory(args, settings), work_brief_options=kakao_work_brief_options(settings)
+            ) if text_limit else None
             with closing(open_db(args.db)) as db:
                 counts = send_test_summary(db, account_id, args.subject, send, text_limit=text_limit,
                                            render_mail=render_mail, after_id=args.after_id)

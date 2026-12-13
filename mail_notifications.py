@@ -218,30 +218,57 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
     if not during_work_hours(now):
         return
     local_date = now.astimezone(KST).date()
+    unqueued = """
+        FROM messages m
+        JOIN notification_accounts a ON a.account_id = m.account_id
+        LEFT JOIN notification_messages n ON n.message_row_id = m.id
+        LEFT JOIN notification_baseline_uidls b ON b.account_id = m.account_id AND b.uidl = m.uidl
+        WHERE m.account_id = ? AND m.id > a.start_after AND n.message_row_id IS NULL
+          AND b.uidl IS NULL
+    """
+    rows = db.execute(f"""
+        SELECT m.id, m.summary, COALESCE(m.received_at, m.first_seen_at) AS observed_at
+        {unqueued}
+        ORDER BY m.id
+    """, (account_id,)).fetchall()
+
+    digest, individual = [], []
+    for row in rows:
+        observed = datetime.fromisoformat(row["observed_at"]).astimezone(KST)
+        if observed > now:
+            continue
+        if observed.date() == local_date and during_work_hours(observed):
+            individual.append(row)
+        else:
+            digest.append(row)
+
+    jobs = []
+    if render_digest or render_mail:
+        separator = "\n" if render_digest else "\n\n"
+        for group, text in work_digest_batches(digest, render_digest or render_mail, text_limit,
+                                               separator=separator):
+            jobs.append(("digest", group, text))
+    else:
+        digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
+        for offset in range(0, len(digest), digest_size):
+            group = digest[offset:offset + digest_size]
+            jobs.append(("digest", group, notification_text("digest", group, text_limit)))
+    for row in individual:
+        if render_mail:
+            text = render_mail(row["id"], text_limit)
+        else:
+            text = notification_text("individual", [row], text_limit)
+        jobs.append(("individual", [row], text))
+    if not jobs:
+        return
+
     with db:
         db.execute("BEGIN IMMEDIATE")
-        rows = db.execute("""
-            SELECT m.id, m.summary, COALESCE(m.received_at, m.first_seen_at) AS observed_at
-            FROM messages m
-            JOIN notification_accounts a ON a.account_id = m.account_id
-            LEFT JOIN notification_messages n ON n.message_row_id = m.id
-            LEFT JOIN notification_baseline_uidls b ON b.account_id = m.account_id AND b.uidl = m.uidl
-            WHERE m.account_id = ? AND m.id > a.start_after AND n.message_row_id IS NULL
-              AND b.uidl IS NULL
-            ORDER BY m.id
-        """, (account_id,)).fetchall()
-
-        digest, individual = [], []
-        for row in rows:
-            observed = datetime.fromisoformat(row["observed_at"]).astimezone(KST)
-            if observed > now:
+        eligible = {row["id"] for row in db.execute(f"SELECT m.id {unqueued}", (account_id,))}
+        for kind, group, text in jobs:
+            # A stale digest must be rebuilt so its text and stored mail IDs agree.
+            if any(row["id"] not in eligible for row in group):
                 continue
-            if observed.date() == local_date and during_work_hours(observed):
-                individual.append(row)
-            else:
-                digest.append(row)
-
-        def enqueue(kind, group, text):
             notification_id = uuid4().hex
             body_format = "kakao_work" if render_mail or (kind == "digest" and render_digest) else "summary"
             db.execute("""
@@ -250,23 +277,6 @@ def queue_summaries(db, account_id, now, text_limit=None, *, render_mail=None, r
             """, (notification_id, account_id, kind, text, text_limit, body_format))
             db.executemany("INSERT INTO notification_messages VALUES (?, ?)",
                            [(row["id"], notification_id) for row in group])
-
-        if render_digest or render_mail:
-            separator = "\n" if render_digest else "\n\n"
-            for group, text in work_digest_batches(digest, render_digest or render_mail, text_limit,
-                                                   separator=separator):
-                enqueue("digest", group, text)
-        else:
-            digest_size = DIGEST_SIZE if text_limit is None else max(1, min(DIGEST_SIZE, (text_limit - 20) // 80))
-            for offset in range(0, len(digest), digest_size):
-                group = digest[offset:offset + digest_size]
-                enqueue("digest", group, notification_text("digest", group, text_limit))
-        for row in individual:
-            if render_mail:
-                text = render_mail(row["id"], text_limit)
-            else:
-                text = notification_text("individual", [row], text_limit)
-            enqueue("individual", [row], text)
 
 
 def recover_uncertain_notifications(db, account_id):
