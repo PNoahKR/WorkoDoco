@@ -38,7 +38,7 @@ from mail_notifications import (
 from mail_search import REQUEST_HEADER, display_text, read_mail, read_mail_db, request_search_terms, search_local
 from mail_summary import Evidence, WorkDetails, analyze_work, relevant_excerpts, summarize, support_window_summary
 
-from mail_worker_log import WorkerLog, elapsed_ms
+from mail_worker_log import LogPolicy, WorkerLog, elapsed_ms
 
 DEFAULT_DB = Path(".mail-agent") / "mail.sqlite3"
 GROUPWARE_DB = Path(".mail-agent") / "groupware-test.sqlite3"
@@ -107,6 +107,7 @@ def ai_provider(settings):
 
 def load_settings(config_path=None, environ=None, *, include_ai=False, include_pop3=False):
     path = config_path or LOCAL_CONFIG
+    log_policy = LogPolicy()
     values = {}
     if config_path is not None or path.exists():
         try:
@@ -116,8 +117,14 @@ def load_settings(config_path=None, environ=None, *, include_ai=False, include_p
         except FileNotFoundError as error:
             raise ValueError("지정한 설정 파일을 찾을 수 없습니다.") from error
         for name, entries in sections.items():
+            if name == "logging" and isinstance(entries, dict):
+                try:
+                    log_policy = LogPolicy(**entries)
+                except TypeError as error:
+                    raise ValueError("[logging] 항목 이름과 값 형식을 예시 파일과 비교하세요.") from error
+                continue
             if name not in CONFIG_FIELDS or not isinstance(entries, dict):
-                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag], [work], [ai] 표를 사용할 수 있습니다.")
+                raise ValueError("설정 파일에는 [pop3], [messenger], [kakao], [rag], [work], [ai], [logging] 표를 사용할 수 있습니다.")
             for key, value in entries.items():
                 field = CONFIG_FIELDS[name].get(key)
                 if field is None or type(value) is not field[1]:
@@ -133,7 +140,7 @@ def load_settings(config_path=None, environ=None, *, include_ai=False, include_p
     if include_pop3:
         dotenv_keys.add("POP3_PASSWORD")
     dotenv = load_dotenv(LOCAL_ENV, dotenv_keys) if dotenv_keys else {}
-    return ChainMap(process, dotenv, values)
+    return ChainMap({"logging_policy": log_policy}, process, dotenv, values)
 
 
 class HtmlText(HTMLParser):
@@ -495,11 +502,6 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
     stop = Event()
     hold_uncertain = settings.get("MESSENGER_PROVIDER", "webhook").strip().lower() == "kakao"
 
-    log = WorkerLog(path)
-    emit = log.emit
-    print(f"워커 로그 · {log.path}", flush=True)
-    emit("worker_started", provider="kakao" if hold_uncertain else "webhook", poll_seconds=poll_seconds)
-
     def collect():
         while not stop.is_set():
             started = perf_counter()
@@ -522,7 +524,11 @@ def run_notifications(path, connection, account_id, settings, send, poll_seconds
                 print("POP3 수집에 실패했습니다. 다음 주기에 다시 시도합니다.", file=sys.stderr, flush=True)
             stop.wait(poll_seconds)
 
-    with closing(open_db(path)) as db:
+    policy = settings.get("logging_policy", LogPolicy())
+    with closing(WorkerLog(path, policy)) as log, closing(open_db(path)) as db:
+        emit = log.emit
+        print(f"워커 로그 · {log.path or '비활성화'}", flush=True)
+        emit("worker_started", provider="kakao" if hold_uncertain else "webhook", poll_seconds=poll_seconds)
         open_outbox(db, account_id)
         if hold_uncertain:
             recovered = recover_uncertain_notifications(db, account_id)

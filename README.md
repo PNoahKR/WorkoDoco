@@ -251,6 +251,8 @@ POP3_PASSWORD="실제 POP3 비밀번호"
 
 카카오톡 발송 결과가 불명확하면 해당 알림은 수신 확인 대기로 남습니다. `notification-review list`로 확인 대기 알림을 찾고, 실제 수신 내역을 대조한 뒤 수신 완료 또는 재시도 여부를 기록하세요. [워커 운영과 SQLite 복구](docs/worker-recovery.md)
 
+워커의 JSONL 로그는 `mail_agent.local.toml`의 `[logging]`에서 설정합니다. 기본값은 한국 시간 기준 매일 또는 파일당 10 MiB에 교체하고, gzip으로 압축해 DB별로 최대 30일, 500 MiB까지 보관합니다. [로그 롤링과 보관](docs/worker-recovery.md#로그-롤링과-보관)
+
 ## 개발과 테스트
 
 ```sh

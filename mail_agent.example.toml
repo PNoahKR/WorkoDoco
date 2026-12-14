@@ -34,3 +34,14 @@ username = "test@example.com"
 # port = 11434
 # kakao_brief = true
 # auto_send = false
+
+# 워커를 다시 시작하면 적용됩니다. directory를 생략하면 DB 옆 logs 폴더를 사용합니다.
+[logging]
+enabled = true
+directory = ".mail-agent/logs"
+level = "INFO"
+rotation = "daily"
+max_size_mb = 10
+retention_days = 30
+max_total_size_mb = 500
+compress = true
